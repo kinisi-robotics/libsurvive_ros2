@@ -181,6 +181,12 @@ RestartDecision restart_due(
 // the previous run wrote. Any other argument string is returned unchanged.
 std::string stamp_record_path(const std::string & driver_args, const std::string & stamp);
 
+// Replace the file at `path` with `content` atomically and durably: write
+// `<path>.tmp`, fsync it, rename it over `path`, fsync the directory. A crash
+// leaves either the old file or the new one, never a partial one. False (and no
+// temporary file left behind) if any step fails.
+bool write_file_atomically(const std::string & path, const std::string & content);
+
 // Per-session calibration on respawn: when the session's frozen-calibration
 // marker exists, a node that was launched to solve from scratch must instead
 // come up frozen. Drops every "--force-calibrate [value]" and adds
