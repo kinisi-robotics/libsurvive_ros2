@@ -1,0 +1,116 @@
+From 083833ee694fc8c5029321491345435ca6596a6c Mon Sep 17 00:00:00 2001
+From: beaucasque <kariboumedia@gmail.com>
+Date: Mon, 31 Aug 2026 21:29:11 -0400
+Subject: [PATCH 09/11] driver_vive.libusb.h: survive_disconnect_device: defer
+ close out of the transfer callback
+
+handle_transfer() is libusb's transfer-completion callback: it runs on the
+event thread while libusb holds the current transfer's locks. On a
+non-COMPLETED status it reached survive_disconnect_device(), which called
+survive_close_usb_device() synchronously. That function calls
+libusb_cancel_transfer() on every interface -- including the one whose
+callback is currently executing -- and survive_config_cancel() reaches
+libusb the same way.
+
+Re-entering libusb from inside its own callback makes pthread_mutex_lock()
+fail, so usbi_mutex_lock() (os/threads_posix.h) asserts and the process
+aborts:
+
+    Warning: 2.703381 T23 Device disconnect: 1
+    python: ../../libusb/os/threads_posix.h:46: usbi_mutex_lock:
+            Assertion `pthread_mutex_lock(mutex) == 0' failed.
+
+Reproduced consistently with four full-speed Vive trackers behind a
+single-TT USB 2.0 hub: transaction-translator saturation makes a transfer
+fail about 2.7 s after start, and the process dies every time. Three
+trackers on the same hub ran for hours without an error. Moving to a
+multi-TT hub removes the trigger but not the latent bug -- any failing
+transfer reaches this path, including an optical dropout or a tracker
+powering off.
+
+survive_disconnect_device() now only marks the interfaces down and raises
+request_disconnect. The poll loop in survive_usb_poll() consumes it and
+calls survive_close_usb_device() off-callback, where no libusb lock is
+held. This mirrors the existing request_close mechanism, which is already
+consumed from the same loop -- the deferral scheme was there, this path
+simply did not use it.
+
+The transfer being handled is still cleaned up as before by the shutdown:
+label at the end of handle_transfer(), so per-transfer accounting
+(active_transfers, request_close) is unchanged.
+
+Carried by libsurvive_ros2: the same failure path as the previous patch;
+closing the device from inside the callback re-enters libusb while it
+holds the transfer's locks.
+
+Upstream: not merged. From
+https://github.com/collabora/libsurvive/pull/383 (commit d858c63, the
+continuation of https://github.com/collabora/libsurvive/pull/372).
+Drop when the pin includes #383 or #372.
+---
+ src/driver_vive.c        | 10 ++++++++++
+ src/driver_vive.libusb.h | 19 ++++++++++++++++++-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/src/driver_vive.c b/src/driver_vive.c
+index 5b0a590..0431ec0 100755
+--- a/src/driver_vive.c
++++ b/src/driver_vive.c
+@@ -452,6 +452,9 @@ struct SurviveUSBInfo {
+ 	struct survive_config_packet *cfg_user;
+ 
+ 	bool request_close, request_reopen;
++	/* Raised from the libusb transfer-completion callback, consumed by the
++	   poll loop off-callback. See survive_disconnect_device(). */
++	bool request_disconnect;
+ };
+ 
+ struct SurviveViveData {
+@@ -1048,6 +1051,13 @@ int survive_vive_usb_poll(SurviveContext *ctx, void *v) {
+ 
+ 		survive_config_poll(usbInfo);
+ 
++		/* Close requested from a transfer callback: do it HERE, on the poll
++		   thread, where no libusb lock is held. */
++		if (usbInfo->request_disconnect) {
++			usbInfo->request_disconnect = false;
++			survive_close_usb_device(usbInfo);
++		}
++
+ 		if (survive_handle_close_request_flag(usbInfo)) {
+ 			i--;
+ 		}
+diff --git a/src/driver_vive.libusb.h b/src/driver_vive.libusb.h
+index 69c447e..91d1688 100644
+--- a/src/driver_vive.libusb.h
++++ b/src/driver_vive.libusb.h
+@@ -204,8 +204,25 @@ cleanup_and_rtn:
+ static inline void survive_close_usb_device(struct SurviveUSBInfo *usbInfo);
+ 
+ static void survive_disconnect_device(SurviveUSBInterface *iface) {
++	struct SurviveUSBInfo *usbInfo = iface->usbInfo;
+ 	iface->ctx = 0;
+-	survive_close_usb_device(iface->usbInfo);
++
++	/* We are inside handle_transfer(), i.e. inside libusb's
++	   transfer-completion callback: the event thread holds the current
++	   transfer's locks. survive_close_usb_device() calls
++	   libusb_cancel_transfer() on every interface -- including the one being
++	   handled -- and survive_config_cancel() reaches libusb the same way.
++	   Re-entering libusb from here makes pthread_mutex_lock() fail, and
++	   usbi_mutex_lock() (os/threads_posix.h) asserts: abort().
++
++	   Only mark here. The poll loop calls survive_close_usb_device()
++	   off-callback, where no lock is held. The transfer being handled is
++	   still cleaned up as before by the shutdown: label below. */
++	for (size_t j = 0; j < usbInfo->interface_cnt; j++) {
++		usbInfo->interfaces[j].shutdown = 1;
++		usbInfo->interfaces[j].assoc_obj = 0;
++	}
++	usbInfo->request_disconnect = true;
+ }
+ static void handle_transfer(struct libusb_transfer *transfer) {
+ 	uint64_t time = OGGetAbsoluteTimeUS();
+-- 
+2.53.0
+
