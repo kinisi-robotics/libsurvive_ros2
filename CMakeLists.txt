@@ -173,6 +173,12 @@ if(BUILD_TESTING)
     TIMEOUT 120
     APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
   target_link_libraries(test_component_lifecycle libsurvive_ros2_component)
+
+  # The worker serves every tracker on each wake-up; libsurvive's dummy driver.
+  ament_add_gtest(test_event_drain
+    test/test_event_drain.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_event_drain libsurvive_ros2_component)
 endif()
 
 # Export all include directories and declare the package

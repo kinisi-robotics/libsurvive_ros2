@@ -151,6 +151,26 @@ static void ros_from_pose(
 namespace libsurvive_ros2
 {
 
+bool drain_simple_events(
+  SurviveSimpleContext * actx, const std::function<void(const SurviveSimpleEvent &)> & handle,
+  std::size_t max_events)
+{
+  SurviveSimpleEvent event = {};
+  for (std::size_t handled = 0; handled < max_events; ++handled) {
+    // The event ring first; once it is empty, a pose event per object whose
+    // update flag is set (the flag is cleared as its event is made).
+    const auto type = survive_simple_next_event(actx, &event);
+    if (type == SurviveSimpleEventType_Shutdown) {
+      return false;
+    }
+    if (type == SurviveSimpleEventType_None) {
+      break;
+    }
+    handle(event);
+  }
+  return true;
+}
+
 Component::Component(const rclcpp::NodeOptions & options)
 : Node("libsurvive_ros2", options),
   actx_(nullptr),
@@ -724,6 +744,8 @@ void Component::publish_diagnostics()
       add_kv(status, "connected", state.connected ? "true" : "false");
       add_kv(status, "imu_age_s", num(snap.imu_age_s));
       add_kv(status, "device_lost_restart_after_s", num(device_lost_restart_after_s_));
+      add_kv(status, "poses_published", std::to_string(snap.poses_published));
+      add_kv(status, "pose_rate_hz", num(snap.pose_rate_hz));
       tracking_status_publisher_->publish(status);
       array.status.push_back(status);
     }
@@ -732,127 +754,153 @@ void Component::publish_diagnostics()
   diagnostics_publisher_->publish(array);
 }
 
+void Component::publish_lighthouse_tf(const SurviveSimpleObject * lighthouse)
+{
+  SurvivePose pose = {};
+  auto timecode = survive_simple_object_get_latest_pose(lighthouse, &pose);
+  if (timecode > 0) {
+    geometry_msgs::msg::TransformStamped pose_msg;
+    pose_msg.header.stamp = this->get_ros_time("lighthouse", timecode);
+    pose_msg.header.frame_id = tracking_frame_;
+    pose_msg.child_frame_id = survive_simple_serial_number(lighthouse);
+    ros_from_pose(&pose_msg.transform, pose);
+    tf_static_broadcaster_->sendTransform(pose_msg);
+  }
+}
+
+void Component::handle_event(const SurviveSimpleEvent & event)
+{
+  switch (event.event_type) {
+    // TYPE: Pose update. A lighthouse's pose changed: re-send its static
+    // transform now rather than at the next lighthouse_rate tick.
+    case SurviveSimpleEventType_PoseUpdateEvent: {
+        const struct SurviveSimplePoseUpdatedEvent * pose_event =
+          survive_simple_get_pose_updated_event(&event);
+        if (survive_simple_object_get_type(pose_event->object) ==
+          SurviveSimpleObject_LIGHTHOUSE)
+        {
+          publish_lighthouse_tf(pose_event->object);
+          break;
+        }
+        SurvivePose pose = {};
+        const FLT timecode = survive_simple_object_get_latest_pose(pose_event->object, &pose);
+        // Publish the latest pose, once: a pose already sent is not sent again.
+        FLT & last_timecode = last_pose_timecode_[pose_event->object];
+        if (timecode > 0 && timecode != last_timecode) {
+          last_timecode = timecode;
+          geometry_msgs::msg::TransformStamped pose_msg;
+          pose_msg.header.stamp = this->get_ros_time("tracker", timecode);
+          pose_msg.header.frame_id = tracking_frame_;
+          pose_msg.child_frame_id = survive_simple_serial_number(pose_event->object);
+          ros_from_pose(&pose_msg.transform, pose);
+          tf_broadcaster_->sendTransform(pose_msg);
+          // Stamp pose freshness in ROS time at receive — robust to
+          // libsurvive's internal clock bases. Read by publish_diagnostics
+          // (same worker thread, so no lock needed).
+          last_pose_time_[pose_msg.child_frame_id] = this->now();
+          {
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            health_for(pose_msg.child_frame_id).on_pose(mono_now());
+          }
+        }
+        break;
+      }
+
+    // TYPE: Button update
+    case SurviveSimpleEventType_ButtonEvent: {
+        const struct SurviveSimpleButtonEvent * button_event = survive_simple_get_button_event(
+          &event);
+        auto obj = button_event->object;
+        sensor_msgs::msg::Joy joy_msg;
+        // The device may have been destroyed since the event was queued:
+        // read it under the simple API's lock, and only while it is alive
+        // (patches/0020).
+        survive_simple_lock(actx_);
+        const bool alive = survive_simple_get_survive_object(obj) != nullptr;
+        if (alive) {
+          joy_msg.header.frame_id = survive_simple_serial_number(obj);
+          joy_msg.axes.resize(SURVIVE_MAX_AXIS_COUNT * 2);
+          joy_msg.buttons.resize(SURVIVE_BUTTON_MAX * 2);
+          int64_t mask = survive_simple_object_get_button_mask(obj);
+          mask |= (survive_simple_object_get_touch_mask(obj) << SURVIVE_BUTTON_MAX);
+          for (int i = 0; i < SURVIVE_MAX_AXIS_COUNT * 2; i++) {
+            joy_msg.axes[i] =
+              static_cast<float>(survive_simple_object_get_input_axis(obj, (enum SurviveAxis)i));
+          }
+          for (int i = 0; i < mask && i < static_cast<int>(joy_msg.buttons.size()); i++) {
+            joy_msg.buttons[i] = (mask >> i) & 1;
+          }
+        }
+        survive_simple_unlock(actx_);
+        if (alive) {
+          joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
+          joy_publisher_->publish(joy_msg);
+        }
+        break;
+      }
+
+    // TYPE: Configuration update
+    case SurviveSimpleEventType_ConfigEvent: {
+        const struct SurviveSimpleConfigEvent * config_event = survive_simple_get_config_event(
+          &event);
+        // cfg points into the device's SurviveObject, which libsurvive
+        // frees when the device goes away; the simple API sets it to NULL
+        // for a queued event (patches/0020), and holding its lock while the
+        // object is alive keeps it valid for the copy.
+        diagnostic_msgs::msg::KeyValue cfg_msg;
+        survive_simple_lock(actx_);
+        const bool alive = config_event->cfg != nullptr &&
+          survive_simple_get_survive_object(config_event->object) != nullptr;
+        if (alive) {
+          cfg_msg.key = survive_simple_serial_number(config_event->object);
+          cfg_msg.value = config_event->cfg;
+        }
+        survive_simple_unlock(actx_);
+        if (alive) {
+          cfg_publisher_->publish(cfg_msg);
+        }
+        break;
+      }
+
+    // TYPE: Device add event
+    case SurviveSimpleEventType_DeviceAdded: {
+        const struct SurviveSimpleObjectEvent * object_event = survive_simple_get_object_event(
+          &event);
+        RCLCPP_INFO(
+          this->get_logger(), "A new device %s was added at time %lf",
+          survive_simple_serial_number(object_event->object),
+          this->get_ros_time("connect", object_event->time).seconds()
+        );
+        break;
+      }
+
+    // TYPE: no-op
+    case SurviveSimpleEventType_None: {
+        break;
+      }
+
+    // We should never get here.
+    default:
+      RCLCPP_WARN(this->get_logger(), "Unknown event");
+      break;
+  }
+}
+
 void Component::work()
 {
   RCLCPP_INFO(this->get_logger(), "Start listening for events..");
 
-  // Poll for events.
-  struct SurviveSimpleEvent event = {};
-  while (survive_simple_wait_for_event(
-      actx_,
-      &event) != SurviveSimpleEventType_Shutdown && rclcpp::ok() && !stopping_)
-  {
-    // Business logic depends on the event type
-    switch (event.event_type) {
-      // TYPE: Pose update (limit to non-lighthouses only)
-      case SurviveSimpleEventType_PoseUpdateEvent: {
-          const struct SurviveSimplePoseUpdatedEvent * pose_event =
-            survive_simple_get_pose_updated_event(&event);
-          if (survive_simple_object_get_type(pose_event->object) !=
-            SurviveSimpleObject_LIGHTHOUSE)
-          {
-            SurvivePose pose = {};
-            auto timecode = survive_simple_object_get_latest_pose(pose_event->object, &pose);
-            if (timecode > 0) {
-              geometry_msgs::msg::TransformStamped pose_msg;
-              pose_msg.header.stamp = this->get_ros_time("tracker", timecode);
-              pose_msg.header.frame_id = tracking_frame_;
-              pose_msg.child_frame_id = survive_simple_serial_number(pose_event->object);
-              ros_from_pose(&pose_msg.transform, pose);
-              tf_broadcaster_->sendTransform(pose_msg);
-              // Stamp pose freshness in ROS time at receive — robust to
-              // libsurvive's internal clock bases. Read by publish_diagnostics
-              // (same worker thread, so no lock needed).
-              last_pose_time_[pose_msg.child_frame_id] = this->now();
-              {
-                std::lock_guard<std::mutex> lock(health_mutex_);
-                health_for(pose_msg.child_frame_id).on_pose(mono_now());
-              }
-            }
-          }
-          break;
-        }
+  bool running = true;
+  while (running && rclcpp::ok() && !stopping_) {
+    // Wait (100 ms at most) for libsurvive to signal anything, then handle all
+    // of it: every queued event, then the latest pose of every object with an
+    // update. One event per wake-up starved the trackers later in libsurvive's
+    // list, since its pose updates are served first-flagged-first.
+    survive_simple_wait_for_update(actx_);
+    running = drain_simple_events(
+      actx_, [this](const SurviveSimpleEvent & event) {handle_event(event);});
 
-      // TYPE: Button update
-      case SurviveSimpleEventType_ButtonEvent: {
-          const struct SurviveSimpleButtonEvent * button_event = survive_simple_get_button_event(
-            &event);
-          auto obj = button_event->object;
-          sensor_msgs::msg::Joy joy_msg;
-          // The device may have been destroyed since the event was queued:
-          // read it under the simple API's lock, and only while it is alive
-          // (patches/0020).
-          survive_simple_lock(actx_);
-          const bool alive = survive_simple_get_survive_object(obj) != nullptr;
-          if (alive) {
-            joy_msg.header.frame_id = survive_simple_serial_number(obj);
-            joy_msg.axes.resize(SURVIVE_MAX_AXIS_COUNT * 2);
-            joy_msg.buttons.resize(SURVIVE_BUTTON_MAX * 2);
-            int64_t mask = survive_simple_object_get_button_mask(obj);
-            mask |= (survive_simple_object_get_touch_mask(obj) << SURVIVE_BUTTON_MAX);
-            for (int i = 0; i < SURVIVE_MAX_AXIS_COUNT * 2; i++) {
-              joy_msg.axes[i] =
-                static_cast<float>(survive_simple_object_get_input_axis(obj, (enum SurviveAxis)i));
-            }
-            for (int i = 0; i < mask && i < static_cast<int>(joy_msg.buttons.size()); i++) {
-              joy_msg.buttons[i] = (mask >> i) & 1;
-            }
-          }
-          survive_simple_unlock(actx_);
-          if (alive) {
-            joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
-            joy_publisher_->publish(joy_msg);
-          }
-          break;
-        }
-
-      // TYPE: Configuration update
-      case SurviveSimpleEventType_ConfigEvent: {
-          const struct SurviveSimpleConfigEvent * config_event = survive_simple_get_config_event(
-            &event);
-          // cfg points into the device's SurviveObject, which libsurvive
-          // frees when the device goes away; the simple API sets it to NULL
-          // for a queued event (patches/0020), and holding its lock while the
-          // object is alive keeps it valid for the copy.
-          diagnostic_msgs::msg::KeyValue cfg_msg;
-          survive_simple_lock(actx_);
-          const bool alive = config_event->cfg != nullptr &&
-            survive_simple_get_survive_object(config_event->object) != nullptr;
-          if (alive) {
-            cfg_msg.key = survive_simple_serial_number(config_event->object);
-            cfg_msg.value = config_event->cfg;
-          }
-          survive_simple_unlock(actx_);
-          if (alive) {
-            cfg_publisher_->publish(cfg_msg);
-          }
-          break;
-        }
-
-      // TYPE: Device add event
-      case SurviveSimpleEventType_DeviceAdded: {
-          const struct SurviveSimpleObjectEvent * object_event = survive_simple_get_object_event(
-            &event);
-          RCLCPP_INFO(
-            this->get_logger(), "A new device %s was added at time %lf",
-            survive_simple_serial_number(object_event->object),
-            this->get_ros_time("connect", object_event->time).seconds()
-          );
-          break;
-        }
-
-      // TYPE: no-op
-      case SurviveSimpleEventType_None: {
-          break;
-        }
-
-      // We should never get here.
-      default:
-        RCLCPP_WARN(this->get_logger(), "Unknown event");
-        break;
-    }
-
-    // Always update the base stations
+    // Re-send every lighthouse's static transform every lighthouse_rate seconds.
     auto time_now = this->get_clock()->now();
     if (time_now.seconds() - last_base_station_update_.seconds() > lighthouse_rate_) {
       last_base_station_update_ = time_now;
@@ -860,16 +908,7 @@ void Component::work()
         it = survive_simple_get_next_object(actx_, it))
       {
         if (survive_simple_object_get_type(it) == SurviveSimpleObject_LIGHTHOUSE) {
-          SurvivePose pose = {};
-          auto timecode = survive_simple_object_get_latest_pose(it, &pose);
-          if (timecode > 0) {
-            geometry_msgs::msg::TransformStamped pose_msg;
-            pose_msg.header.stamp = this->get_ros_time("lighthouse", timecode);
-            pose_msg.header.frame_id = tracking_frame_;
-            pose_msg.child_frame_id = survive_simple_serial_number(it);
-            ros_from_pose(&pose_msg.transform, pose);
-            tf_static_broadcaster_->sendTransform(pose_msg);
-          }
+          publish_lighthouse_tf(it);
         }
       }
     }
@@ -877,7 +916,7 @@ void Component::work()
     // Publish diagnostics at a decimated rate. The loop is event-driven, so gate
     // on wall-clock seconds (compared as doubles, matching the base-station gate
     // above) rather than on rclcpp::Time subtraction, which would require matching
-    // clock sources. survive_simple_wait_for_event() wakes at least every 100 ms
+    // clock sources. survive_simple_wait_for_update() wakes at least every 100 ms
     // (its condvar timeout) even when no events arrive, so a stalled/lost tracker
     // still gets diagnostics published at up to ~10 Hz — reporting the degradation
     // (rising pose_age_s) rather than looking like a dead node. A diagnostics_rate
