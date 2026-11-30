@@ -179,6 +179,12 @@ if(BUILD_TESTING)
     test/test_event_drain.cpp
     APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
   target_link_libraries(test_event_drain libsurvive_ros2_component)
+
+  # freeze_calibration's checks and atomic config write; libsurvive's dummy driver.
+  ament_add_gtest(test_freeze_calibration
+    test/test_freeze_calibration.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_freeze_calibration libsurvive_ros2_component)
 endif()
 
 # Export all include directories and declare the package
