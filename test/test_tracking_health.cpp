@@ -345,11 +345,55 @@ TEST(StampRecordPath, OnlyRewritesTheRecordArgument)
   using libsurvive_ros2::stamp_record_path;
   EXPECT_EQ(
     stamp_record_path("--disable-calibrate 1 --record /tmp/a.rec --light-relock-timeout 3", "T"),
-    "--disable-calibrate 1 --record /tmp/a.rec.T --light-relock-timeout 3");
-  EXPECT_EQ(stamp_record_path("--record /tmp/a.rec", "T"), "--record /tmp/a.rec.T");
+    "--disable-calibrate 1 --record /tmp/a.T.rec --light-relock-timeout 3");
+  EXPECT_EQ(stamp_record_path("--record /tmp/a.rec", "T"), "--record /tmp/a.T.rec");
   EXPECT_EQ(stamp_record_path("--disable-calibrate 1", "T"), "--disable-calibrate 1");
   EXPECT_EQ(stamp_record_path("--record --foo", "T"), "--record --foo") << "no path: untouched";
   EXPECT_EQ(stamp_record_path("", "T"), "");
+}
+
+TEST(StampRecordPath, KeepsTheExtensionLibsurviveCompressesOn)
+{
+  using libsurvive_ros2::stamp_record_path;
+  // libsurvive gzips a recording whose name ends in ".gz"; the stamp used to
+  // go after it, so soak recordings were written uncompressed.
+  EXPECT_EQ(stamp_record_path("--record /data/run.rec.gz", "T"), "--record /data/run.T.rec.gz");
+  EXPECT_EQ(
+    stamp_record_path("-c /cfg/lh.json --record run.gz --v 5", "T"),
+    "-c /cfg/lh.json --record run.T.gz --v 5") << "a relative path after another path";
+  EXPECT_EQ(stamp_record_path("--record /data.d/run", "T"), "--record /data.d/run.T") <<
+    "a dot in a directory is not an extension";
+  EXPECT_EQ(stamp_record_path("--record /data/.run.gz", "T"), "--record /data/.run.T.gz") <<
+    "a hidden file keeps its leading dot";
+}
+
+TEST(PeriodicGate, FiresOncePerPeriod)
+{
+  libsurvive_ros2::PeriodicGate gate(1.0);
+  EXPECT_TRUE(gate.due(100.0)) << "the first call fires";
+  EXPECT_FALSE(gate.due(100.5));
+  EXPECT_TRUE(gate.due(101.0));
+  EXPECT_FALSE(gate.due(101.9));
+}
+
+TEST(PeriodicGate, AClockThatJumpedBackDoesNotHoldItOff)
+{
+  // A wall-clock step back of an hour used to silence diagnostics for an hour.
+  libsurvive_ros2::PeriodicGate gate(0.1);
+  EXPECT_TRUE(gate.due(5000.0));
+  EXPECT_TRUE(gate.due(1400.0));
+  EXPECT_FALSE(gate.due(1400.05));
+  EXPECT_TRUE(gate.due(1400.2));
+}
+
+TEST(TrackingHealth, RetainsOnlyTheWindowWithoutSnapshots)
+{
+  // publish_diagnostics=false: nothing ever calls snapshot(), and the windowed
+  // counts used to keep every hit since start (thousands per second).
+  TrackingHealth h;
+  run_tracking(h, 0.0, 60.0, 4);
+  // 0.5 s window at 100 Hz: ~50 per lighthouse for hits and solved, ~50 poses.
+  EXPECT_LE(h.retained_events(), 9u * 52u);
 }
 
 TEST(FrozenDriverArgs, RewritesOnlyWhenMarkerExists)

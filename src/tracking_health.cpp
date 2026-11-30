@@ -50,6 +50,7 @@ void TrackingHealth::on_hit(int lighthouse, double t)
     return;
   }
   hits_[lighthouse].push_back(t);
+  prune(hits_[lighthouse], t);
 }
 
 void TrackingHealth::on_solved_sweep(int lighthouse, double t)
@@ -58,6 +59,7 @@ void TrackingHealth::on_solved_sweep(int lighthouse, double t)
     return;
   }
   solved_[lighthouse].push_back(t);
+  prune(solved_[lighthouse], t);
   last_solved_ = std::max(last_solved_, t);
 }
 
@@ -70,12 +72,31 @@ void TrackingHealth::on_pose(double t)
 {
   last_pose_ = std::max(last_pose_, t);
   poses_.push_back(t);
+  prune(poses_, t);
   ++poses_published_;
 }
 
 void TrackingHealth::on_imu(double t)
 {
   last_imu_ = std::max(last_imu_, t);
+}
+
+std::size_t TrackingHealth::retained_events() const
+{
+  std::size_t n = poses_.size();
+  for (std::size_t lh = 0; lh < kMaxLighthouses; ++lh) {
+    n += hits_[lh].size() + solved_[lh].size();
+  }
+  return n;
+}
+
+bool PeriodicGate::due(double now)
+{
+  if (now - last_ >= period_s_ || now < last_) {
+    last_ = now;
+    return true;
+  }
+  return false;
 }
 
 void TrackingHealth::prune(std::deque<double> & q, double now)
@@ -190,7 +211,14 @@ std::string stamp_record_path(const std::string & driver_args, const std::string
   if (path_end == std::string::npos) {
     path_end = driver_args.size();
   }
-  return driver_args.substr(0, path_end) + "." + stamp + driver_args.substr(path_end);
+  // The stamp goes before the first dot of the file name (not counting a
+  // leading one), or at the end when the name has no extension.
+  const std::size_t slash = driver_args.rfind('/', path_end - 1);
+  const bool in_dir = slash != std::string::npos && slash >= path_start;
+  const std::size_t name_start = in_dir ? slash + 1 : path_start;
+  const std::size_t dot = driver_args.find('.', name_start + 1);
+  const std::size_t at_stamp = (dot == std::string::npos || dot >= path_end) ? path_end : dot;
+  return driver_args.substr(0, at_stamp) + "." + stamp + driver_args.substr(at_stamp);
 }
 bool write_file_atomically(const std::string & path, const std::string & content)
 {
