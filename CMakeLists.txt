@@ -185,6 +185,12 @@ if(BUILD_TESTING)
     test/test_freeze_calibration.cpp
     APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
   target_link_libraries(test_freeze_calibration libsurvive_ros2_component)
+
+  # IMU hook chain, IMU message, lighthouse TF filter; libsurvive's dummy driver.
+  ament_add_gtest(test_component_helpers
+    test/test_component_helpers.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_component_helpers libsurvive_ros2_component)
 endif()
 
 # Export all include directories and declare the package
