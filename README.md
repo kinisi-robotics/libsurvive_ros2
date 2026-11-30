@@ -54,6 +54,7 @@ or disconnected):
 | `connected` | `false` once libsurvive closed the device (unplugged, USB reset) and no device with this serial came back; the row then stays at ERROR with `pose_source=none` |
 | `imu_age_s` | seconds since the last IMU sample (`inf` if never); drives the lost-device restart |
 | `wedge_restart_after_s`, `device_lost_restart_after_s` | the configured restart thresholds |
+| `poses_published`, `pose_rate_hz` | poses broadcast on `/tf` for this tracker since the process started, and their rate over the last 500 ms. libsurvive reports at most 250 Hz per tracker (`imu_freq`); every wake-up of the node's worker publishes the latest new pose of every tracker |
 
 Per base station (`libsurvive/lighthouse/<serial>`): the calibration flags and variance as before, plus
 `hits_500ms`, `solved_sweeps_500ms`, `visible`, and `ootx_conflict_id` / `ootx_conflict_count`. A base

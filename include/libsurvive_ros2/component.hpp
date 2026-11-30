@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -57,6 +58,15 @@
 namespace libsurvive_ros2
 {
 
+// Hand every event libsurvive's simple API has pending to `handle`: the queued
+// events (buttons, configs, devices added) first, then one pose event per
+// object whose pose was updated, until nothing is left or max_events were
+// handled. Returns false once libsurvive reports Shutdown (its poll thread
+// stopped).
+bool drain_simple_events(
+  SurviveSimpleContext * actx, const std::function<void(const SurviveSimpleEvent &)> & handle,
+  std::size_t max_events = 1024);
+
 class Component : public rclcpp::Node
 {
 public:
@@ -80,6 +90,9 @@ public:
 
 private:
   void work();
+  void handle_event(const SurviveSimpleEvent & event);
+  // Re-send a lighthouse's pose on /tf_static.
+  void publish_lighthouse_tf(const SurviveSimpleObject * lighthouse);
 
   // A tracker as libsurvive's simple API lists it. A device libsurvive destroyed
   // stays listed with no SurviveObject behind it (patches/0020): connected is
@@ -131,6 +144,9 @@ private:
   // ROS time each tracker's pose was last broadcast, for pose-freshness in
   // diagnostics. Written and read only on the worker thread, so no lock needed.
   std::map<std::string, rclcpp::Time> last_pose_time_;
+  // libsurvive timecode of the pose last published per object, so a pose is
+  // published once. Worker thread only.
+  std::map<const SurviveSimpleObject *, FLT> last_pose_timecode_;
 
   // Optical-tracking health per tracker serial, fed from libsurvive's sweep /
   // sweep-angle / datalog hooks and the pose events, read by publish_diagnostics().
