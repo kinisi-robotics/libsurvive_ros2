@@ -1,0 +1,53 @@
+From 955aac6825c32ac4e596820e351bbbc6d61d1989 Mon Sep 17 00:00:00 2001
+From: Mark Stalzer <you@example.com>
+Date: Fri, 13 Mar 2026 08:17:42 -0400
+Subject: [PATCH 13/16] solve_global_scene: treat MP_MAXITER as calibration
+ failure
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+MP_MAXITER (return code 5) means the solver exhausted its iteration
+budget without converging. The current code treats this as success
+(res <= 0 is false), so the unconverged — and potentially wrong —
+lighthouse positions are written to disk via survive_recording and
+the GSS result is accepted.
+
+On the next launch those positions are loaded as the starting point
+for calibration. If the unconverged solve is significantly wrong,
+all subsequent tracking is corrupted and the only recovery is to
+delete config.json.
+
+Adding res == MP_MAXITER to the failure condition rejects unconverged
+GSS solves the same way as explicit solver errors.
+
+Carried by libsurvive_ros2: the per-session flow freezes the first solve
+that passes (survive_calibration_freeze, patch 0004), so an unconverged
+global solve could become the frozen calibration for the whole session.
+
+Upstream: https://github.com/collabora/libsurvive/commit/2f4303c76f53be1919d89d801172fddd7b09aa7a
+(https://github.com/collabora/libsurvive/pull/354; on master after our
+pin 32cf62c). Drop when the pin includes it.
+---
+ src/poser_mpfit.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/poser_mpfit.c b/src/poser_mpfit.c
+index 3c0ed5b..3dcdb44 100644
+--- a/src/poser_mpfit.c
++++ b/src/poser_mpfit.c
+@@ -969,7 +969,10 @@ bool solve_global_scene(struct SurviveContext *ctx, MPFITData *d, PoserDataGloba
+ 
+ 	survive_get_ctx_lock(ctx);
+ 	survive_recording_write_matrix(ctx->recptr, 0, 5, "GSS", &R);
+-	bool status_failure = res <= 0;
++	/* MP_MAXITER means the solver exhausted its iteration budget without
++	 * converging. The result is an intermediate, unconverged pose — treat it
++	 * as a failure so the bad lighthouse positions are not written to disk. */
++	bool status_failure = res <= 0 || res == MP_MAXITER;
+ 	FLT sensor_covariance = d->sensor_variance * d->sensor_variance;
+ 	FLT sensor_error = sqrtf(mpfitctx.stats.sensor_error / mpfitctx.stats.sensor_error_cnt);
+ 	if (status_failure || sensor_error > d->opt.max_cal_error) {
+-- 
+2.53.0
+
