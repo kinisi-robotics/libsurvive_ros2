@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 
 #include "libsurvive_ros2/tracking_health.hpp"
 
@@ -187,16 +188,150 @@ TEST(WedgeRestart, RequiresLongDarknessAndFailedRelocks)
 {
   using libsurvive_ros2::wedge_restart_due;
   const double inf = std::numeric_limits<double>::infinity();
-  EXPECT_TRUE(wedge_restart_due(25.0, 100.0, 5, 20.0, 2));
-  EXPECT_FALSE(wedge_restart_due(19.9, 100.0, 5, 20.0, 2)) << "not dark long enough";
-  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 1, 20.0, 2)) << "mode switch not yet retried enough";
-  EXPECT_TRUE(wedge_restart_due(25.0, 100.0, 2, 20.0, 2)) << "min_relocks is inclusive";
-  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 5, 0.0, 2)) << "after_s <= 0 disables";
-  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 5, -1.0, 2));
-  EXPECT_TRUE(wedge_restart_due(inf, 25.0, 5, 20.0, 2)) << "wedged on a fresh open: dark since start";
-  EXPECT_FALSE(wedge_restart_due(inf, 15.0, 5, 20.0, 2)) << "fresh open, still within the window";
-  EXPECT_FALSE(wedge_restart_due(inf, 25.0, 0, 20.0, 2)) << "no IMU either (no relocks): not a wedge";
-  EXPECT_TRUE(wedge_restart_due(0.6, 100.0, 0, 0.5, 0)) << "zero min_relocks allowed";
+  EXPECT_TRUE(wedge_restart_due(25.0, 100.0, 5, 20.0, 2, false));
+  EXPECT_FALSE(wedge_restart_due(19.9, 100.0, 5, 20.0, 2, false)) << "not dark long enough";
+  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 1, 20.0, 2, false)) <<
+    "mode switch not yet retried enough";
+  EXPECT_TRUE(wedge_restart_due(25.0, 100.0, 2, 20.0, 2, false)) << "min_relocks is inclusive";
+  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 5, 0.0, 2, false)) << "after_s <= 0 disables";
+  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 5, -1.0, 2, false));
+  EXPECT_TRUE(wedge_restart_due(inf, 25.0, 5, 20.0, 2, false)) <<
+    "wedged on a fresh open: dark since start";
+  EXPECT_FALSE(wedge_restart_due(inf, 15.0, 5, 20.0, 2, false)) <<
+    "fresh open, still within the window";
+  EXPECT_FALSE(wedge_restart_due(inf, 25.0, 0, 20.0, 2, false)) <<
+    "no IMU either (no relocks): not a wedge";
+  EXPECT_TRUE(wedge_restart_due(0.6, 100.0, 0, 0.5, 0, false)) << "zero min_relocks allowed";
+}
+
+TEST(WedgeRestart, NeverWhileAnotherTrackerIsLightTracked)
+{
+  using libsurvive_ros2::wedge_restart_due;
+  EXPECT_FALSE(wedge_restart_due(25.0, 100.0, 5, 20.0, 2, true)) <<
+    "a restart would cut the tracker that works";
+}
+
+TEST(DeviceLostRestart, OnlyForATrackerSeenEarlier)
+{
+  using libsurvive_ros2::device_lost_restart_due;
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_TRUE(device_lost_restart_due(10.5, 10.0));
+  EXPECT_FALSE(device_lost_restart_due(9.5, 10.0)) << "not silent long enough";
+  EXPECT_FALSE(device_lost_restart_due(inf, 10.0)) << "never delivered IMU in this process";
+  EXPECT_FALSE(device_lost_restart_due(100.0, 0.0)) << "after_s <= 0 disables";
+}
+
+TEST(TrackingHealth, ImuAgeFollowsImuSamples)
+{
+  TrackingHealth h;
+  EXPECT_TRUE(std::isinf(h.snapshot(1.0).imu_age_s));
+  h.on_imu(1.0);
+  EXPECT_NEAR(h.snapshot(3.5).imu_age_s, 2.5, 1e-9);
+  h.on_pose(3.0);
+  EXPECT_NEAR(h.snapshot(3.5).imu_age_s, 2.5, 1e-9) << "a pose is not an IMU sample";
+}
+
+namespace
+{
+
+using libsurvive_ros2::RestartPolicy;
+using libsurvive_ros2::TrackerWatch;
+
+// A tracker at `now`: light-tracked, dark (IMU only, relocking) or gone (no IMU
+// for `silent_s`).
+TrackerWatch light_tracker(const std::string & serial, double now)
+{
+  TrackingHealth h;
+  run_tracking(h, now - 1.0, now, 2);
+  for (double t = now - 1.0; t < now; t += 0.004) {
+    h.on_imu(t);
+  }
+  return TrackerWatch{serial, true, 0, h.snapshot(now)};
+}
+
+TrackerWatch dark_tracker(const std::string & serial, double now, double dark_s, int relocks)
+{
+  TrackingHealth h;
+  run_tracking(h, now - dark_s - 1.0, now - dark_s, 2);
+  run_imu_only(h, now - dark_s, now);
+  for (double t = now - dark_s - 1.0; t < now; t += 0.004) {
+    h.on_imu(t);
+  }
+  return TrackerWatch{serial, true, relocks, h.snapshot(now)};
+}
+
+TrackerWatch gone_tracker(const std::string & serial, double now, double silent_s, bool connected)
+{
+  TrackingHealth h;
+  run_tracking(h, now - silent_s - 1.0, now - silent_s, 2);
+  for (double t = now - silent_s - 1.0; t < now - silent_s; t += 0.004) {
+    h.on_imu(t);
+  }
+  return TrackerWatch{serial, connected, 0, h.snapshot(now)};
+}
+
+const RestartPolicy kPolicy{20.0, 2, 10.0};
+
+}  // namespace
+
+TEST(RestartDue, NothingToDoWhileTracking)
+{
+  const auto d = libsurvive_ros2::restart_due(
+    {light_tracker("LHR-A", 100.0), light_tracker("LHR-B", 100.0)}, 100.0, kPolicy);
+  EXPECT_EQ(d.exit_code, 0);
+}
+
+TEST(RestartDue, ADarkTrackerDoesNotCutALightTrackedOne)
+{
+  // One gripper face down on the table for 30 s while the other works.
+  const auto d = libsurvive_ros2::restart_due(
+    {dark_tracker("LHR-A", 100.0, 30.0, 8), light_tracker("LHR-B", 100.0)}, 100.0, kPolicy);
+  EXPECT_EQ(d.exit_code, 0);
+}
+
+TEST(RestartDue, AWedgedTrackerAloneRestarts)
+{
+  const auto d = libsurvive_ros2::restart_due({dark_tracker("LHR-A", 100.0, 30.0, 8)}, 100.0,
+      kPolicy);
+  EXPECT_EQ(d.exit_code, libsurvive_ros2::kWedgeExitCode);
+  EXPECT_EQ(d.serial, "LHR-A");
+}
+
+TEST(RestartDue, AllTrackersDarkRestarts)
+{
+  // Base stations off, or both trackers wedged: no tracker works, nothing to cut.
+  const auto d = libsurvive_ros2::restart_due(
+    {dark_tracker("LHR-A", 100.0, 30.0, 8), dark_tracker("LHR-B", 100.0, 30.0, 8)}, 100.0,
+    kPolicy);
+  EXPECT_EQ(d.exit_code, libsurvive_ros2::kWedgeExitCode);
+}
+
+TEST(RestartDue, ADeviceThatLeftTheBusRestartsEvenNextToALightTrackedOne)
+{
+  // Relocks need IMU, so a device with no IMU at all never looks wedged; it is
+  // lost, and libsurvive does not reopen it.
+  const auto disconnected = libsurvive_ros2::restart_due(
+    {gone_tracker("LHR-A", 100.0, 12.0, false), light_tracker("LHR-B", 100.0)}, 100.0, kPolicy);
+  EXPECT_EQ(disconnected.exit_code, libsurvive_ros2::kDeviceLostExitCode);
+  EXPECT_EQ(disconnected.serial, "LHR-A");
+  const auto hung = libsurvive_ros2::restart_due(
+    {gone_tracker("LHR-A", 100.0, 12.0, true)}, 100.0, kPolicy);
+  EXPECT_EQ(hung.exit_code, libsurvive_ros2::kDeviceLostExitCode);
+}
+
+TEST(RestartDue, ADeviceBackWithinTheWindowDoesNotRestart)
+{
+  const auto d = libsurvive_ros2::restart_due(
+    {gone_tracker("LHR-A", 100.0, 5.0, false)}, 100.0, kPolicy);
+  EXPECT_EQ(d.exit_code, 0);
+}
+
+TEST(RestartDue, DisabledPoliciesNeverRestart)
+{
+  const auto d = libsurvive_ros2::restart_due(
+    {gone_tracker("LHR-A", 100.0, 60.0, false), dark_tracker("LHR-B", 100.0, 60.0, 8)}, 100.0,
+    RestartPolicy{0.0, 2, 0.0});
+  EXPECT_EQ(d.exit_code, 0);
 }
 
 TEST(StampRecordPath, OnlyRewritesTheRecordArgument)

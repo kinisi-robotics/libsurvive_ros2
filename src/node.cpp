@@ -19,10 +19,12 @@
 // THE SOFTWARE.
 
 // C++ system
+#include <exception>
 #include <memory>
 
 // Others
 #include "libsurvive_ros2/component.hpp"
+#include "libsurvive_ros2/tracking_health.hpp"
 #include "rclcpp/rclcpp.hpp"
 
 
@@ -36,7 +38,15 @@ int main(int argc, char * argv[])
   // away and main() sat in its destructor (worker_thread_.join()) forever —
   // the worker thread kept publishing, but no service or parameter request on
   // this node was ever served.
-  auto node = std::make_shared<libsurvive_ros2::Component>(rclcpp::NodeOptions{});
+  std::shared_ptr<libsurvive_ros2::Component> node;
+  try {
+    node = std::make_shared<libsurvive_ros2::Component>(rclcpp::NodeOptions{});
+  } catch (const std::exception & e) {
+    // Exit non-zero, so a launch file with respawn=True tries again.
+    RCLCPP_FATAL(rclcpp::get_logger("libsurvive_ros2"), "%s", e.what());
+    rclcpp::shutdown();
+    return libsurvive_ros2::kInitFailedExitCode;
+  }
   exec.add_node(node);
   exec.spin();
   rclcpp::shutdown();
