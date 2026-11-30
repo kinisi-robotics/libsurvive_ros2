@@ -93,6 +93,10 @@ public:
 
   double window_s() const {return window_s_;}
 
+  // Timestamps held for the windowed counts. Bounded by the window whether or
+  // not snapshot() is ever called (publish_diagnostics=false).
+  std::size_t retained_events() const;
+
 private:
   void prune(std::deque<double> & q, double now);
 
@@ -108,6 +112,23 @@ private:
   double last_integrated_ = -std::numeric_limits<double>::infinity();
   double last_pose_ = -std::numeric_limits<double>::infinity();
   double last_imu_ = -std::numeric_limits<double>::infinity();
+};
+
+// Fires at most once every period_s, on a clock the caller reads (the node
+// uses std::chrono::steady_clock, so a wall-clock step cannot silence it). The
+// first call fires. A time earlier than the last firing fires too and restarts
+// the period, so even a clock that jumped back cannot hold it off.
+// period_s <= 0 fires on every call.
+class PeriodicGate
+{
+public:
+  explicit PeriodicGate(double period_s = 0.0)
+  : period_s_(period_s) {}
+  bool due(double now);
+
+private:
+  double period_s_;
+  double last_ = -std::numeric_limits<double>::infinity();
 };
 
 // Exit statuses the node uses when it leaves on purpose; the launch file
@@ -176,9 +197,11 @@ struct RestartDecision
 RestartDecision restart_due(
   const std::vector<TrackerWatch> & trackers, double since_start_s, const RestartPolicy & policy);
 
-// Rewrite "--record <path>" in a libsurvive argument string to
-// "--record <path>.<stamp>" so a respawned process does not truncate the file
-// the previous run wrote. Any other argument string is returned unchanged.
+// Rewrite "--record <path>" in a libsurvive argument string to put <stamp>
+// into the file name before its extensions ("run.rec.gz" becomes
+// "run.<stamp>.rec.gz"), so a respawned process does not truncate the file the
+// previous run wrote, and libsurvive still sees the ".gz" it compresses on.
+// Any other argument string is returned unchanged.
 std::string stamp_record_path(const std::string & driver_args, const std::string & stamp);
 
 // Replace the file at `path` with `content` atomically and durably: write
