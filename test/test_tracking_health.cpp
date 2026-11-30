@@ -20,8 +20,14 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include "libsurvive_ros2/tracking_health.hpp"
@@ -370,4 +376,35 @@ TEST(TrackingHealthHits, HitAgeFollowsRawHits)
   EXPECT_TRUE(std::isinf(h.snapshot(10.4).light_age_s)) << "a raw hit is not a solved sweep";
   h.on_solved_sweep(0, 10.5);
   EXPECT_NEAR(h.snapshot(11.0).hit_age_s, 1.0, 1e-9) << "solved sweeps do not count as raw hits";
+}
+
+TEST(WriteFileAtomically, ReplacesTheFileWholeAndLeavesNoTemporary)
+{
+  namespace fs = std::filesystem;
+  const char * tmp = std::getenv("TEST_TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : fs::temp_directory_path().c_str()) / "atomic";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const std::string path = (dir / "marker.frozen").string();
+  const auto inode = [](const std::string & p) {
+      struct stat st{};
+      return ::stat(p.c_str(), &st) == 0 ? st.st_ino : 0;
+    };
+  const auto read = [](const std::string & p) {
+      std::ifstream in(p);
+      std::stringstream ss;
+      ss << in.rdbuf();
+      return ss.str();
+    };
+
+  ASSERT_TRUE(libsurvive_ros2::write_file_atomically(path, "frozen 1\n"));
+  EXPECT_EQ(read(path), "frozen 1\n");
+  const auto first = inode(path);
+  ASSERT_TRUE(libsurvive_ros2::write_file_atomically(path, "frozen 2\n"));
+  EXPECT_EQ(read(path), "frozen 2\n");
+  EXPECT_NE(inode(path), first) << "rewritten in place instead of renamed over";
+  EXPECT_FALSE(fs::exists(path + ".tmp"));
+
+  EXPECT_FALSE(
+    libsurvive_ros2::write_file_atomically((dir / "missing" / "marker").string(), "x"));
 }

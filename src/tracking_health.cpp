@@ -20,8 +20,14 @@
 
 #include "libsurvive_ros2/tracking_health.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <format>  // NOLINT(build/include_order): cpplint predates C++20 <format>
 #include <string>
 #include <vector>
@@ -186,6 +192,41 @@ std::string stamp_record_path(const std::string & driver_args, const std::string
   }
   return driver_args.substr(0, path_end) + "." + stamp + driver_args.substr(path_end);
 }
+bool write_file_atomically(const std::string & path, const std::string & content)
+{
+  const std::string tmp = path + ".tmp";
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return false;
+  }
+  bool ok = true;
+  for (std::size_t done = 0; ok && done < content.size(); ) {
+    const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    ok = n > 0;
+    done += ok ? static_cast<std::size_t>(n) : 0;
+  }
+  ok = ok && ::fsync(fd) == 0;
+  ok = ::close(fd) == 0 && ok;
+  ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+  if (!ok) {
+    std::remove(tmp.c_str());
+    return false;
+  }
+  std::string dir = std::filesystem::path(path).parent_path().string();
+  if (dir.empty()) {
+    dir = ".";
+  }
+  const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    ::fsync(dir_fd);
+    ::close(dir_fd);
+  }
+  return true;
+}
+
 std::string frozen_driver_args(const std::string & driver_args, bool marker_exists)
 {
   if (!marker_exists) {
