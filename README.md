@@ -64,6 +64,16 @@ station whose channel is also used by a foreign station is reported at level ERR
 file is never written, lighthouse poses are never nudged, and a foreign OOTX id on a configured channel is
 logged and flagged instead of overwriting the stored slot (see `patches/README.md`).
 
+**Freezing a per-session calibration.** A node launched with `--force-calibrate` solves the room from scratch;
+the `freeze_calibration` service (`std_srvs/Trigger`) then writes the solve to the config file and locks it for
+the rest of the process. It holds libsurvive's context lock while it checks and writes, so a solve in progress
+cannot change the calibration under it. The config file is written to `<file>.tmp`, fsynced and renamed over the
+old one (`patches/0021`), so a crash or power cut leaves the old file or the new one, never a truncated one; the
+`calibration_marker_file` (if set) is written the same way. The service returns `success=false`, and freezes
+nothing, when no base station is solved, when fewer than `expected_lighthouses` (default 0: no count required)
+are, or when the file cannot be written; the message names the stations seen but not solved. A calibration that
+is already frozen returns `success=true` with a message that starts with `already frozen`.
+
 **Occlusion self-heal.** A tracker that loses all light for `light_relock_timeout_s` (default 3 s) while
 still reporting IMU gets the lightcap mode switch re-sent by the driver — the same USB feature report a
 fresh process sends at startup. Set the parameter `<= 0` to disable. `light_relock_force_interval_s`

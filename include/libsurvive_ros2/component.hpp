@@ -67,6 +67,23 @@ bool drain_simple_events(
   SurviveSimpleContext * actx, const std::function<void(const SurviveSimpleEvent &)> & handle,
   std::size_t max_events = 1024);
 
+// What a freeze_calibration request did.
+struct FreezeOutcome
+{
+  bool success = false;
+  // True when this call froze the calibration (and wrote the config file).
+  bool froze = false;
+  int solved = 0;
+  std::string message;
+};
+
+// Freeze the calibration if it is ready: at least one base station solved, and
+// at least expected_lighthouses of them when that is > 0. Takes libsurvive's
+// context lock, under which its solvers update the calibration that
+// survive_calibration_freeze writes to the config file (atomically, see
+// patches/0021). Already frozen is a success that says so.
+FreezeOutcome freeze_calibration_now(SurviveContext * ctx, int expected_lighthouses);
+
 class Component : public rclcpp::Node
 {
 public:
@@ -180,6 +197,9 @@ private:
   // marker file is written so that a respawn (wedge restart) of the same session
   // comes back frozen instead of re-solving. Empty disables the marker logic.
   std::string calibration_marker_file_;
+  // freeze_calibration refuses to freeze with fewer solved base stations than
+  // this. 0 only requires one.
+  int expected_lighthouses_ = 0;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr freeze_service_;
   void freeze_calibration(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> request,

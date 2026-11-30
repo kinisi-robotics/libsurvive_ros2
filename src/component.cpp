@@ -25,7 +25,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <format>  // NOLINT(build/include_order): cpplint predates C++20 <format>
 #include <limits>
 #include <memory>
@@ -246,6 +245,8 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("device_lost_restart_after_s", device_lost_restart_after_s_);
   this->declare_parameter("calibration_marker_file", calibration_marker_file_);
   this->get_parameter("calibration_marker_file", calibration_marker_file_);
+  this->declare_parameter("expected_lighthouses", expected_lighthouses_);
+  this->get_parameter("expected_lighthouses", expected_lighthouses_);
 
   // Setup driver parameters.
   std::string driver_args;
@@ -519,35 +520,71 @@ std::string num(double value)
 }
 }  // namespace
 
+FreezeOutcome freeze_calibration_now(SurviveContext * ctx, int expected_lighthouses)
+{
+  FreezeOutcome out;
+  // The context lock, not the simple API's poll_mutex: the posers, the global
+  // scene solver and the lighthouse filter update ctx->bsd and the lighthouse
+  // config under it, and the hooks take poll_mutex inside it, so holding both
+  // here in the other order could deadlock.
+  survive_get_ctx_lock(ctx);
+  std::string unsolved;
+  for (int i = 0; i < ctx->activeLighthouses; ++i) {
+    const BaseStationData & bsd = ctx->bsd[i];
+    if (bsd.PositionSet && bsd.OOTXSet) {
+      ++out.solved;
+    } else if (bsd.OOTXSet) {
+      unsolved += std::format(
+        "{}LHB-{:X} (channel {})", unsolved.empty() ? "" : ", ", bsd.BaseStationID,
+        static_cast<int>(bsd.mode));
+    }
+  }
+  if (survive_calibration_frozen(ctx)) {
+    out.success = true;
+    out.message = std::format(
+      "already frozen ({} base stations solved): nothing changed", out.solved);
+  } else if (out.solved == 0) {
+    out.message = "not frozen: no base station is solved yet";
+  } else if (expected_lighthouses > 0 && out.solved < expected_lighthouses) {
+    out.message = std::format(
+      "not frozen: only {} of the {} expected base stations are solved{}{}", out.solved,
+      expected_lighthouses, unsolved.empty() ? "" : "; seen but not solved: ", unsolved);
+  } else if (!survive_calibration_freeze(ctx)) {
+    out.message = "not frozen: the calibration file could not be written";
+  } else {
+    out.success = true;
+    out.froze = true;
+    out.message = std::format(
+      "calibration saved and frozen with {} base stations solved", out.solved);
+  }
+  survive_release_ctx_lock(ctx);
+  return out;
+}
+
 void Component::freeze_calibration(
   const std::shared_ptr<std_srvs::srv::Trigger::Request>/*request*/,
   std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
-  SurviveContext * ctx = survive_simple_get_ctx(actx_);
-  survive_simple_lock(actx_);
-  const bool froze = survive_calibration_freeze(ctx);
-  survive_simple_unlock(actx_);
-  response->success = true;
-  if (!froze) {
-    response->message = "calibration was already frozen";
-    return;
-  }
-  response->message = "calibration saved and frozen";
-  if (!calibration_marker_file_.empty()) {
-    std::ofstream marker(calibration_marker_file_);
-    if (marker) {
-      const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-      char stamp[32];
-      std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
-      marker << "frozen " << stamp << "\n";
-    } else {
-      RCLCPP_WARN(
+  const FreezeOutcome outcome =
+    freeze_calibration_now(survive_simple_get_ctx(actx_), expected_lighthouses_);
+  response->success = outcome.success;
+  response->message = outcome.message;
+  if (outcome.froze && !calibration_marker_file_.empty()) {
+    const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
+    if (!write_file_atomically(calibration_marker_file_, std::string("frozen ") + stamp + "\n")) {
+      RCLCPP_ERROR(
         this->get_logger(), "could not write calibration marker %s: a respawn in this session "
         "would re-solve the calibration", calibration_marker_file_.c_str());
       response->message += " (marker file not writable)";
     }
   }
-  RCLCPP_INFO(this->get_logger(), "%s", response->message.c_str());
+  if (outcome.success) {
+    RCLCPP_INFO(this->get_logger(), "freeze_calibration: %s", response->message.c_str());
+  } else {
+    RCLCPP_WARN(this->get_logger(), "freeze_calibration: %s", response->message.c_str());
+  }
 }
 
 void Component::publish_diagnostics()
