@@ -1,0 +1,389 @@
+From 766de8bc36e45a7ea8362938671ec45000a9f80e Mon Sep 17 00:00:00 2001
+From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:59:30 +0000
+Subject: [PATCH 11/11] test_cases: cover the libusb transfer callback with a
+ fake libusb
+
+driver_vive_transfer_test compiles driver_vive.c against mock_libusb.c
+(based on the mock in collabora/libsurvive#378) and drives
+handle_transfer() for a wired Tracker 3.0 with no hardware:
+
+- dark lightcap and idle buttons endpoints time out for 30 s and stay
+  armed, never counting toward "Device turned off";
+- an IMU timeout below the threshold is resubmitted, and the third in a
+  row reopens the device, with the close deferred to the poll loop;
+- a STALL clears the halt before the retry;
+- a resubmitted transfer is not freed, error_count counts each error
+  once, and the eleventh error disconnects without calling back into
+  libusb from the callback;
+- a failed resubmit after a timeout releases the transfer.
+
+Carried by libsurvive_ros2 with the patches it tests. Not built by
+libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
+kinisi_ros builds and runs it with Bazel. Drop with them.
+---
+ src/test_cases/CMakeLists.txt              |   7 +
+ src/test_cases/driver_vive_transfer_test.c | 216 +++++++++++++++++++++
+ src/test_cases/mock_libusb.c               | 109 +++++++++++
+ 3 files changed, 332 insertions(+)
+ create mode 100644 src/test_cases/driver_vive_transfer_test.c
+ create mode 100644 src/test_cases/mock_libusb.c
+
+diff --git a/src/test_cases/CMakeLists.txt b/src/test_cases/CMakeLists.txt
+index 3e376e5..7fa8049 100644
+--- a/src/test_cases/CMakeLists.txt
++++ b/src/test_cases/CMakeLists.txt
+@@ -9,6 +9,13 @@ IF(NOT WIN32)
+     LIST(APPEND SURVIVE_TESTS watchman)
+     set(watchman_ADDITIONAL_LIBS driver_vive)
+ endif()
++
++# Compiles driver_vive.c into the test against a fake libusb (mock_libusb.c), so it links neither the
++# driver_vive plugin nor ${LIBUSB_LIBRARY}; the core survive library does not pull libusb in.
++IF(NOT WIN32 AND NOT USE_HIDAPI)
++    LIST(APPEND SURVIVE_TESTS driver_vive_transfer_test)
++    set(driver_vive_transfer_test_ADDITIONAL_SRCS mock_libusb.c)
++endif()
+ SET(SURVIVE_TESTS_EXE)
+ foreach(test ${SURVIVE_TESTS})
+     list(APPEND SURVIVE_TESTS_EXE test-${test})
+diff --git a/src/test_cases/driver_vive_transfer_test.c b/src/test_cases/driver_vive_transfer_test.c
+new file mode 100644
+index 0000000..c409883
+--- /dev/null
++++ b/src/test_cases/driver_vive_transfer_test.c
+@@ -0,0 +1,216 @@
++/* Tests for the libusb transfer callback, handle_transfer() in driver_vive.libusb.h, on a wired Tracker 3.0
++ * (T20, 28de:2300: IMU, lightcap and buttons on separate interrupt endpoints).
++ *
++ * driver_vive.c is compiled into this test (handle_transfer and AttachInterface are static) and linked against a
++ * fake libusb (mock_libusb.c) that records submit, cancel, free and clear_halt calls, so no hardware is needed.
++ * The test must not link the real libusb or the driver_vive plugin.
++ *
++ * What each test guards:
++ * - A timed-out transfer is resubmitted (collabora/libsurvive#378). Without it, ~1 s of total occlusion stops a
++ *   wired tracker's light data for the rest of the process.
++ * - Timeouts on endpoints that are silent in normal use (lightcap in the dark, buttons) never count toward
++ *   "Device turned off"; the IMU endpoint keeps the 3-strike rule.
++ * - A STALL clears the halt before the retry (#378).
++ * - A successfully resubmitted transfer is not freed, and error_count counts each error once (#372/#383).
++ * - Closing the device is deferred out of the callback: no libusb_cancel_transfer from inside it (#372/#383).
++ */
++#include "../driver_vive.c"
++#include "test_case.h"
++
++extern int mock_libusb_submit_transfer_calls;
++extern int mock_libusb_submit_transfer_result;
++extern int mock_libusb_cancel_transfer_calls;
++extern int mock_libusb_free_transfer_calls;
++extern int mock_libusb_clear_halt_calls;
++extern unsigned char mock_libusb_clear_halt_last_endpoint;
++void mock_libusb_reset(void);
++
++struct test_tracker {
++	SurviveContext *ctx;
++	SurviveViveData sv;
++	struct SurviveUSBInfo usbInfo;
++	SurviveUSBInterface *imu, *lightcap, *buttons;
++};
++
++static const struct DeviceInfo *find_t20(void) {
++	for (const struct DeviceInfo *info = KnownDeviceTypes; info->name; info++) {
++		if (info->vid == 0x28de && info->pid == 0x2300)
++			return info;
++	}
++	return 0;
++}
++
++static SurviveUSBInterface *find_interface(struct SurviveUSBInfo *usbInfo, enum USB_IF_t type) {
++	for (size_t i = 0; i < usbInfo->interface_cnt; i++) {
++		if (usbInfo->interfaces[i].which_interface_am_i == type)
++			return &usbInfo->interfaces[i];
++	}
++	return 0;
++}
++
++/* Opens a fake T20 the way survive_vive_add_usb_device does: one interrupt transfer in flight per endpoint. */
++static int open_tracker(struct test_tracker *t) {
++	memset(t, 0, sizeof(*t));
++	t->ctx = survive_init(0, 0);
++	if (!t->ctx)
++		return -1;
++	t->sv.ctx = t->ctx;
++
++	const struct DeviceInfo *info = find_t20();
++	if (!info)
++		return -2;
++
++	t->usbInfo.handle = (USBHANDLE)0x1234; /* opaque to the mock */
++	t->usbInfo.viveData = &t->sv;
++	t->usbInfo.device_info = info;
++	t->usbInfo.nextCfgSubmitTime = -1; /* config negotiation already finished */
++	t->usbInfo.so = survive_create_device(t->ctx, "HTC", &t->usbInfo, info->codename, 0);
++
++	for (int i = 0; i < MAX_INTERFACES_PER_DEVICE && info->endpoints[i].num; i++) {
++		if (AttachInterface(&t->sv, &t->usbInfo, &info->endpoints[i], t->usbInfo.handle, survive_data_cb))
++			return -3;
++	}
++
++	t->imu = find_interface(&t->usbInfo, USB_IF_TRACKER1_IMU);
++	t->lightcap = find_interface(&t->usbInfo, USB_IF_TRACKER1_LIGHTCAP);
++	t->buttons = find_interface(&t->usbInfo, USB_IF_TRACKER1_BUTTONS);
++	if (!t->imu || !t->lightcap || !t->buttons)
++		return -4;
++
++	mock_libusb_reset();
++	return 0;
++}
++
++static void complete(SurviveUSBInterface *iface, enum libusb_transfer_status status) {
++	iface->transfer->status = status;
++	iface->transfer->actual_length = 0;
++	handle_transfer(iface->transfer);
++}
++
++TEST(ViveTransfer, DarkLightcapAndIdleButtonsStayArmed) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	/* 30 s without light and without a button change: each endpoint times out once a second. */
++	for (int i = 0; i < 30; i++) {
++		complete(t.lightcap, LIBUSB_TRANSFER_TIMED_OUT);
++		complete(t.buttons, LIBUSB_TRANSFER_TIMED_OUT);
++		TEST_PRINTF("timeout %d: submits %d, shutdown %d/%d, reopen %d\n", i + 1, mock_libusb_submit_transfer_calls,
++					(int)t.lightcap->shutdown, (int)t.buttons->shutdown, (int)t.usbInfo.request_reopen);
++		ASSERT_EQ(mock_libusb_submit_transfer_calls, 2 * (i + 1));
++		ASSERT_EQ((int)t.lightcap->shutdown, 0);
++		ASSERT_EQ((int)t.buttons->shutdown, 0);
++	}
++
++	ASSERT_EQ((int)t.lightcap->consecutive_timeouts, 0);
++	ASSERT_EQ((int)t.buttons->consecutive_timeouts, 0);
++	ASSERT_EQ((int)t.usbInfo.request_reopen, 0);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 0);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 0);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 0);
++	ASSERT_EQ((int)t.usbInfo.active_transfers, 3);
++	return 0;
++}
++
++TEST(ViveTransfer, ImuTimeoutBelowThresholdResubmits) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++
++	TEST_PRINTF("consecutive_timeouts %u, submits %d\n", t.imu->consecutive_timeouts,
++				mock_libusb_submit_transfer_calls);
++	ASSERT_EQ((int)t.imu->consecutive_timeouts, 2);
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 2);
++	ASSERT_EQ((int)t.imu->shutdown, 0);
++	ASSERT_EQ((int)t.usbInfo.request_reopen, 0);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 0);
++	return 0;
++}
++
++TEST(ViveTransfer, SilentImuTurnsDeviceOffOutsideCallback) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++
++	TEST_PRINTF("reopen %d, disconnect %d, cancels %d, frees %d\n", (int)t.usbInfo.request_reopen,
++				(int)t.usbInfo.request_disconnect, mock_libusb_cancel_transfer_calls, mock_libusb_free_transfer_calls);
++	/* The third timeout in a row on the liveness endpoint reopens the device ... */
++	ASSERT_EQ((int)t.usbInfo.request_reopen, 1);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 1);
++	ASSERT_EQ((int)t.imu->shutdown, 1);
++	ASSERT_EQ((int)t.lightcap->shutdown, 1);
++	ASSERT_EQ((int)t.buttons->shutdown, 1);
++	/* ... and only the transfer being handled is released here; the others are cancelled by the poll loop. */
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 1);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 0);
++	ASSERT_EQ(t.imu->transfer == 0, 1);
++	ASSERT_EQ((int)t.usbInfo.active_transfers, 2);
++
++	/* What survive_vive_usb_poll then does off-callback. */
++	t.usbInfo.request_disconnect = false;
++	survive_close_usb_device(&t.usbInfo);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 2);
++	return 0;
++}
++
++TEST(ViveTransfer, StallClearsHaltAndKeepsTransfer) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	complete(t.imu, LIBUSB_TRANSFER_STALL);
++
++	TEST_PRINTF("clear_halt %d on 0x%02x, submits %d, frees %d, error_count %u\n", mock_libusb_clear_halt_calls,
++				mock_libusb_clear_halt_last_endpoint, mock_libusb_submit_transfer_calls,
++				mock_libusb_free_transfer_calls, t.imu->error_count);
++	ASSERT_EQ(mock_libusb_clear_halt_calls, 1);
++	ASSERT_EQ((int)mock_libusb_clear_halt_last_endpoint, 0x81);
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 1);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 0);
++	ASSERT_EQ(t.imu->transfer != 0, 1);
++	ASSERT_EQ((int)t.imu->error_count, 1);
++	return 0;
++}
++
++TEST(ViveTransfer, TransferErrorsRetryThenDisconnect) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	/* Ten retries are in the budget; a resubmitted transfer is in flight and must not be freed. */
++	for (int i = 0; i < 10; i++) {
++		complete(t.lightcap, LIBUSB_TRANSFER_ERROR);
++		TEST_PRINTF("error %d: submits %d, frees %d, error_count %u\n", i + 1, mock_libusb_submit_transfer_calls,
++					mock_libusb_free_transfer_calls, t.lightcap->error_count);
++		ASSERT_EQ(mock_libusb_free_transfer_calls, 0);
++		ASSERT_EQ(mock_libusb_submit_transfer_calls, i + 1);
++		ASSERT_EQ((int)t.lightcap->error_count, i + 1);
++	}
++
++	/* The eleventh disconnects the device (no reopen) without re-entering libusb from the callback. */
++	complete(t.lightcap, LIBUSB_TRANSFER_ERROR);
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 10);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 1);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 0);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 1);
++	ASSERT_EQ((int)t.usbInfo.request_reopen, 0);
++	ASSERT_EQ((int)t.imu->shutdown, 1);
++	return 0;
++}
++
++TEST(ViveTransfer, FailedResubmitAfterTimeoutReleasesTransfer) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	mock_libusb_submit_transfer_result = LIBUSB_ERROR_NO_DEVICE;
++	complete(t.lightcap, LIBUSB_TRANSFER_TIMED_OUT);
++
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 1);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 1);
++	ASSERT_EQ(t.lightcap->transfer == 0, 1);
++	ASSERT_EQ((int)t.usbInfo.active_transfers, 2);
++	return 0;
++}
+diff --git a/src/test_cases/mock_libusb.c b/src/test_cases/mock_libusb.c
+new file mode 100644
+index 0000000..149bbc0
+--- /dev/null
++++ b/src/test_cases/mock_libusb.c
+@@ -0,0 +1,109 @@
++/* Fake libusb for driver_vive_transfer_test.c, which compiles driver_vive.c into the test and drives its
++ * libusb transfer callback (handle_transfer) without hardware. The real libusb must NOT be linked into that
++ * test: these are the only definitions the linker may see.
++ *
++ * The calls the test checks are recorded in mock_libusb_*; everything else is a stub that only satisfies the
++ * linker. Based on the mock in https://github.com/collabora/libsurvive/pull/378.
++ */
++/* Matches the include-path resolution in ../driver_vive.h. */
++#ifdef SURVIVE_LIBUSB_NO_DIR
++#include <libusb.h>
++#elif defined(SURVIVE_LIBUSB_UNVER_DIR)
++#include <libusb/libusb.h>
++#else
++#include <libusb-1.0/libusb.h>
++#endif
++
++#include <stdlib.h>
++#include <string.h>
++
++int mock_libusb_submit_transfer_calls = 0;
++int mock_libusb_submit_transfer_result = 0;
++int mock_libusb_cancel_transfer_calls = 0;
++int mock_libusb_free_transfer_calls = 0;
++int mock_libusb_clear_halt_calls = 0;
++unsigned char mock_libusb_clear_halt_last_endpoint = 0;
++
++void mock_libusb_reset(void) {
++	mock_libusb_submit_transfer_calls = 0;
++	mock_libusb_submit_transfer_result = 0;
++	mock_libusb_cancel_transfer_calls = 0;
++	mock_libusb_free_transfer_calls = 0;
++	mock_libusb_clear_halt_calls = 0;
++	mock_libusb_clear_halt_last_endpoint = 0;
++}
++
++int libusb_init(libusb_context **ctx) { return 0; }
++void libusb_exit(libusb_context *ctx) {}
++void libusb_set_debug(libusb_context *ctx, int level) {}
++int libusb_set_option(libusb_context *ctx, enum libusb_option option, ...) { return 0; }
++const struct libusb_version *libusb_get_version(void) {
++	static struct libusb_version v = {1, 0, 27, 0, "", ""};
++	return &v;
++}
++int libusb_has_capability(uint32_t capability) { return 0; }
++const char *libusb_error_name(int errcode) { return "mock_error"; }
++
++ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list) {
++	*list = NULL;
++	return 0;
++}
++void libusb_free_device_list(libusb_device **list, int unref_devices) {}
++
++int libusb_open(libusb_device *dev, libusb_device_handle **handle) {
++	*handle = (libusb_device_handle *)dev;
++	return 0;
++}
++void libusb_close(libusb_device_handle *dev_handle) {}
++libusb_device *libusb_get_device(libusb_device_handle *dev_handle) { return (libusb_device *)dev_handle; }
++
++int libusb_get_device_descriptor(libusb_device *dev, struct libusb_device_descriptor *desc) {
++	memset(desc, 0, sizeof(*desc));
++	return 0;
++}
++int libusb_get_config_descriptor(libusb_device *dev, uint8_t config_index, struct libusb_config_descriptor **config) {
++	static struct libusb_config_descriptor conf;
++	memset(&conf, 0, sizeof(conf));
++	*config = &conf;
++	return 0;
++}
++void libusb_free_config_descriptor(struct libusb_config_descriptor *config) {}
++
++int libusb_reset_device(libusb_device_handle *dev_handle) { return 0; }
++int libusb_set_auto_detach_kernel_driver(libusb_device_handle *dev_handle, int enable) { return 0; }
++int libusb_claim_interface(libusb_device_handle *dev_handle, int interface_number) { return 0; }
++int libusb_release_interface(libusb_device_handle *dev_handle, int interface_number) { return 0; }
++int libusb_clear_halt(libusb_device_handle *dev_handle, unsigned char endpoint) {
++	mock_libusb_clear_halt_calls++;
++	mock_libusb_clear_halt_last_endpoint = endpoint;
++	return 0;
++}
++
++struct libusb_transfer *libusb_alloc_transfer(int iso_packets) {
++	return calloc(1, sizeof(struct libusb_transfer));
++}
++void libusb_free_transfer(struct libusb_transfer *transfer) {
++	if (transfer) {
++		mock_libusb_free_transfer_calls++;
++		free(transfer);
++	}
++}
++int libusb_submit_transfer(struct libusb_transfer *transfer) {
++	mock_libusb_submit_transfer_calls++;
++	return mock_libusb_submit_transfer_result;
++}
++int libusb_cancel_transfer(struct libusb_transfer *transfer) {
++	mock_libusb_cancel_transfer_calls++;
++	return 0;
++}
++
++int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *tv) { return 0; }
++int libusb_handle_events(libusb_context *ctx) { return 0; }
++int libusb_handle_event(libusb_context *ctx) { return 0; }
++
++int libusb_hotplug_register_callback(libusb_context *ctx, int events, int flags, int vendor_id, int product_id,
++									 int dev_class, libusb_hotplug_callback_fn cb_fn, void *user_data,
++									 libusb_hotplug_callback_handle *callback_handle) {
++	return LIBUSB_ERROR_NOT_SUPPORTED;
++}
++void libusb_hotplug_deregister_callback(libusb_context *ctx, libusb_hotplug_callback_handle callback_handle) {}
+-- 
+2.53.0
+

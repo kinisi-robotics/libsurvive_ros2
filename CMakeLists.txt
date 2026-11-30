@@ -41,8 +41,9 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 # Find the core interface library. Upstream libsurvive is pinned and then
 # patched with the series in patches/ (see patches/README.md): record-mode
 # calibration freeze, OOTX channel-conflict reporting, the light-relock
-# self-heal and two upstream robustness fixes. The patch step is idempotent
-# (the checkout is reset to the pin first) so re-running the build is safe.
+# self-heal, USB transfer-callback fixes and upstream robustness fixes. The
+# patch step is idempotent (the checkout is reset to the pin first) so
+# re-running the build is safe.
 find_package(Git REQUIRED)
 file(GLOB LIBSURVIVE_PATCHES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch")
 list(SORT LIBSURVIVE_PATCHES)
