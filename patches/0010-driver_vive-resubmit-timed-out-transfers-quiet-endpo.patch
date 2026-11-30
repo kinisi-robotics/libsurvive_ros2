@@ -1,0 +1,124 @@
+From 13126faa7f53671e340383df0ec34e07e365aa03 Mon Sep 17 00:00:00 2001
+From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:57:48 +0000
+Subject: [PATCH 10/11] driver_vive: resubmit timed-out transfers; quiet
+ endpoints never mean "device off"
+
+handle_transfer() gives every non-HMD interface a 1 s timeout once its
+first packet arrives. On LIBUSB_TRANSFER_TIMED_OUT with fewer than 3
+consecutive timeouts it returned without resubmitting the transfer, and
+nothing else resubmits it, so the endpoint never completed again and the
+3-strike "Device turned off" branch could never be reached either.
+
+A wired Tracker 3.0 (T20, 28de:2300) has its own lightcap endpoint, and
+that endpoint is completely silent while no base station is in view. So
+about 1 s of total occlusion stopped the tracker's light data for the
+rest of the process while its IMU endpoint kept streaming: the
+"total-occlusion wedge". Re-sending the lightcap mode switch (patch
+0003's relock) cannot cure it, because no IN transfer is pending on the
+endpoint to read anything back; only a fresh open did.
+
+Resubmit a timed-out transfer, as collabora/libsurvive#378 does, with
+one change: only endpoints that always stream (the IMU endpoints and the
+RF receivers' combined endpoint) count toward "Device turned off". With
+#378 as is, 3 s of darkness on the lightcap endpoint (or 3 s without a
+button change on the buttons endpoint) would close and reopen a healthy
+tracker, destroying its SurviveObject. The lightcap and buttons
+endpoints of wired devices are resubmitted without counting. The IMU
+endpoint keeps the 3-strike rule as the liveness signal. A failed
+resubmit is now logged instead of silently dropping the endpoint.
+
+Also from #378: clear the halt condition before retrying a
+LIBUSB_TRANSFER_STALL, or the retry stalls again.
+
+Carried by libsurvive_ros2: this is the likely root cause of the
+total-occlusion wedge seen on the UMI rig (light never comes back after
+the tracker is covered, IMU keeps flowing, only a restart cures it).
+
+Upstream: not merged. Based on
+https://github.com/collabora/libsurvive/pull/378 (commit 42dd8ad),
+changed so quiet endpoints do not count toward "Device turned off"
+(issue https://github.com/collabora/libsurvive/issues/266 is the same
+"T20 Device turned off" family). Drop when upstream resubmits timed-out
+transfers without reopening a tracker that is only in the dark.
+---
+ src/driver_vive.libusb.h | 52 +++++++++++++++++++++++++++++++++-------
+ 1 file changed, 44 insertions(+), 8 deletions(-)
+
+diff --git a/src/driver_vive.libusb.h b/src/driver_vive.libusb.h
+index 91d1688..f7a5afc 100644
+--- a/src/driver_vive.libusb.h
++++ b/src/driver_vive.libusb.h
+@@ -224,25 +224,61 @@ static void survive_disconnect_device(SurviveUSBInterface *iface) {
+ 	}
+ 	usbInfo->request_disconnect = true;
+ }
++/* Endpoints that are silent for long stretches in normal use. Only the wired devices have these as separate
++   endpoints; the IMU endpoints and the RF receivers' combined endpoint stream continuously. */
++static bool survive_usb_interface_can_go_quiet(int which_interface_am_i) {
++	switch (which_interface_am_i) {
++	case USB_IF_HMD_LIGHTCAP:
++	case USB_IF_TRACKER0_LIGHTCAP:
++	case USB_IF_TRACKER1_LIGHTCAP:
++	case USB_IF_W_WATCHMAN1_LIGHTCAP:
++	case USB_IF_HMD_BUTTONS:
++	case USB_IF_TRACKER0_BUTTONS:
++	case USB_IF_TRACKER1_BUTTONS:
++	case USB_IF_W_WATCHMAN1_BUTTONS:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static void handle_transfer(struct libusb_transfer *transfer) {
+ 	uint64_t time = OGGetAbsoluteTimeUS();
+ 
+ 	SurviveUSBInterface *iface = transfer->user_data;
+ 	SurviveContext *ctx = iface->ctx;
+ 	if (!iface->shutdown && transfer->status == LIBUSB_TRANSFER_TIMED_OUT) {
+-        iface->consecutive_timeouts++;
+-        if(iface->consecutive_timeouts >= 3) {
+-            SV_WARN("%f %s Device turned off: %d", survive_run_time(ctx), survive_colorize_codename(iface->assoc_obj),
+-                    transfer->status);
+-            goto object_turned_off;
+-        } else {
+-            return;
+-        }
++		/* Only an endpoint that always streams says whether the device is still there. A wired tracker's lightcap
++		   endpoint is silent whenever no base station is in view, and its buttons endpoint whenever no button
++		   changes; counting their timeouts would close and reopen a healthy tracker after 3 s of darkness. */
++		if (!survive_usb_interface_can_go_quiet(iface->which_interface_am_i)) {
++			iface->consecutive_timeouts++;
++			if (iface->consecutive_timeouts >= 3) {
++				SV_WARN("%f %s Device turned off: %d", survive_run_time(ctx),
++						survive_colorize_codename(iface->assoc_obj), transfer->status);
++				goto object_turned_off;
++			}
++		}
++
++		/* A timed-out transfer is no longer in flight and nothing else resubmits it: without this the endpoint
++		   never completes again, which is how ~1 s of total occlusion used to stop a wired tracker's light data
++		   for the rest of the process while its IMU kept streaming. */
++		int rc = libusb_submit_transfer(transfer);
++		if (rc) {
++			SV_WARN("%f %s Could not resubmit %s after a timeout: %d (%s)", survive_run_time(ctx),
++					survive_colorize_codename(iface->assoc_obj), iface->hname, rc, libusb_error_name(rc));
++			goto shutdown;
++		}
++		return;
+ 	}
+ 
+ 	if (!iface->shutdown && transfer->status != LIBUSB_TRANSFER_COMPLETED) {
+ 		SV_WARN("%f %s Device disconnect: %d", survive_run_time(ctx), survive_colorize_codename(iface->assoc_obj),
+ 				transfer->status);
++		/* A stalled endpoint retried without clearing the halt condition stalls again. */
++		if (transfer->status == LIBUSB_TRANSFER_STALL) {
++			libusb_clear_halt(iface->usbInfo->handle, transfer->endpoint);
++		}
+ 		if (iface->error_count++ < 10) {
+ 			if (libusb_submit_transfer(transfer)) {
+ 				goto shutdown;
+-- 
+2.53.0
+
