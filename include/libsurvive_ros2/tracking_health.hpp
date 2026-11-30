@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <string>
@@ -66,6 +67,10 @@ public:
     // Seconds since the last IMU sample; +inf if never. The IMU streams whatever
     // the light does, so silence here means the device itself is gone or hung.
     double imu_age_s = std::numeric_limits<double>::infinity();
+    // Poses published for this tracker since the process started, and their
+    // rate over the window.
+    std::uint64_t poses_published = 0;
+    double pose_rate_hz = 0.0;
     // "light": pose is light-corrected; "imu_only": poses flow but no light is
     // being integrated (dead-reckoning); "none": no recent pose at all.
     std::string pose_source = "none";
@@ -96,6 +101,8 @@ private:
   double pose_stale_after_s_;
   std::array<std::deque<double>, kMaxLighthouses> hits_;
   std::array<std::deque<double>, kMaxLighthouses> solved_;
+  std::deque<double> poses_;
+  std::uint64_t poses_published_ = 0;
   double last_solved_ = -std::numeric_limits<double>::infinity();
   double last_hit_ = -std::numeric_limits<double>::infinity();
   double last_integrated_ = -std::numeric_limits<double>::infinity();

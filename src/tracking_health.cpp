@@ -63,6 +63,8 @@ void TrackingHealth::on_light_integrated(double t)
 void TrackingHealth::on_pose(double t)
 {
   last_pose_ = std::max(last_pose_, t);
+  poses_.push_back(t);
+  ++poses_published_;
 }
 
 void TrackingHealth::on_imu(double t)
@@ -91,6 +93,9 @@ TrackingHealth::Snapshot TrackingHealth::snapshot(double now)
       ++s.lighthouses_visible;
     }
   }
+  prune(poses_, now);
+  s.poses_published = poses_published_;
+  s.pose_rate_hz = window_s_ > 0.0 ? static_cast<double>(poses_.size()) / window_s_ : 0.0;
   s.light_age_s = now - last_solved_;
   s.hit_age_s = now - last_hit_;
   s.light_integrated_age_s = now - last_integrated_;
