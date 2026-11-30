@@ -1,4 +1,4 @@
-From 766de8bc36e45a7ea8362938671ec45000a9f80e Mon Sep 17 00:00:00 2001
+From 4ef1cbdf354e307777f2429319ddfc33f585abf9 Mon Sep 17 00:00:00 2001
 From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:59:30 +0000
 Subject: [PATCH 11/11] test_cases: cover the libusb transfer callback with a
@@ -16,16 +16,20 @@ handle_transfer() for a wired Tracker 3.0 with no hardware:
 - a resubmitted transfer is not freed, error_count counts each error
   once, and the eleventh error disconnects without calling back into
   libusb from the callback;
-- a failed resubmit after a timeout releases the transfer.
+- a failed resubmit after a timeout releases the transfer;
+- attaching an endpoint clears its halt before the first submit
+  (upstream 08b0d8c);
+- an unknown lightcap report id does not set an error that stops the
+  poll thread (upstream 3388071).
 
 Carried by libsurvive_ros2 with the patches it tests. Not built by
 libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
 kinisi_ros builds and runs it with Bazel. Drop with them.
 ---
  src/test_cases/CMakeLists.txt              |   7 +
- src/test_cases/driver_vive_transfer_test.c | 216 +++++++++++++++++++++
- src/test_cases/mock_libusb.c               | 109 +++++++++++
- 3 files changed, 332 insertions(+)
+ src/test_cases/driver_vive_transfer_test.c | 256 +++++++++++++++++++++
+ src/test_cases/mock_libusb.c               | 122 ++++++++++
+ 3 files changed, 385 insertions(+)
  create mode 100644 src/test_cases/driver_vive_transfer_test.c
  create mode 100644 src/test_cases/mock_libusb.c
 
@@ -49,10 +53,10 @@ index 3e376e5..7fa8049 100644
      list(APPEND SURVIVE_TESTS_EXE test-${test})
 diff --git a/src/test_cases/driver_vive_transfer_test.c b/src/test_cases/driver_vive_transfer_test.c
 new file mode 100644
-index 0000000..c409883
+index 0000000..efbb034
 --- /dev/null
 +++ b/src/test_cases/driver_vive_transfer_test.c
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,256 @@
 +/* Tests for the libusb transfer callback, handle_transfer() in driver_vive.libusb.h, on a wired Tracker 3.0
 + * (T20, 28de:2300: IMU, lightcap and buttons on separate interrupt endpoints).
 + *
@@ -68,6 +72,8 @@ index 0000000..c409883
 + * - A STALL clears the halt before the retry (#378).
 + * - A successfully resubmitted transfer is not freed, and error_count counts each error once (#372/#383).
 + * - Closing the device is deferred out of the callback: no libusb_cancel_transfer from inside it (#372/#383).
++ * - Attaching an endpoint clears its halt before the first submit (upstream 08b0d8c).
++ * - An unknown lightcap report id is a warning, not an SV_ERROR that stops the poll thread (upstream 3388071).
 + */
 +#include "../driver_vive.c"
 +#include "test_case.h"
@@ -78,6 +84,7 @@ index 0000000..c409883
 +extern int mock_libusb_free_transfer_calls;
 +extern int mock_libusb_clear_halt_calls;
 +extern unsigned char mock_libusb_clear_halt_last_endpoint;
++extern char mock_libusb_call_log[256];
 +void mock_libusb_reset(void);
 +
 +struct test_tracker {
@@ -85,6 +92,7 @@ index 0000000..c409883
 +	SurviveViveData sv;
 +	struct SurviveUSBInfo usbInfo;
 +	SurviveUSBInterface *imu, *lightcap, *buttons;
++	char attach_calls[256]; /* mock_libusb_call_log while attaching the endpoints */
 +};
 +
 +static const struct DeviceInfo *find_t20(void) {
@@ -121,6 +129,7 @@ index 0000000..c409883
 +	t->usbInfo.nextCfgSubmitTime = -1; /* config negotiation already finished */
 +	t->usbInfo.so = survive_create_device(t->ctx, "HTC", &t->usbInfo, info->codename, 0);
 +
++	mock_libusb_reset();
 +	for (int i = 0; i < MAX_INTERFACES_PER_DEVICE && info->endpoints[i].num; i++) {
 +		if (AttachInterface(&t->sv, &t->usbInfo, &info->endpoints[i], t->usbInfo.handle, survive_data_cb))
 +			return -3;
@@ -132,6 +141,7 @@ index 0000000..c409883
 +	if (!t->imu || !t->lightcap || !t->buttons)
 +		return -4;
 +
++	strcpy(t->attach_calls, mock_libusb_call_log);
 +	mock_libusb_reset();
 +	return 0;
 +}
@@ -269,12 +279,46 @@ index 0000000..c409883
 +	ASSERT_EQ((int)t.usbInfo.active_transfers, 2);
 +	return 0;
 +}
++
++TEST(ViveTransfer, AttachClearsHaltBeforeFirstSubmit) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	/* One clear_halt, then the submit, per endpoint (IMU, lightcap, buttons). */
++	TEST_PRINTF("calls while attaching: %s (expected HSHSHS)\n", t.attach_calls);
++	ASSERT_EQ(strcmp(t.attach_calls, "HSHSHS"), 0);
++	return 0;
++}
++
++TEST(ViveTransfer, UnknownLightcapReportIsNotAnError) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++
++	/* The device's JSON config has been read (survive_data_cb drops packets until then); its content is not used here. */
++	static char conf[] = "{}";
++	t.usbInfo.so->conf = conf;
++
++	/* A lightcap packet with a report id driver_vive does not know (new tracker firmware). */
++	memset(t.lightcap->transfer->buffer, 0, INTBUFFSIZE);
++	t.lightcap->transfer->buffer[0] = 0x7e;
++	t.lightcap->transfer->status = LIBUSB_TRANSFER_COMPLETED;
++	t.lightcap->transfer->actual_length = 64;
++	/* survive_vive_usb_poll releases the context lock around libusb's event handling, and survive_data_cb takes it. */
++	survive_release_ctx_lock(t.ctx);
++	handle_transfer(t.lightcap->transfer);
++	survive_get_ctx_lock(t.ctx);
++
++	TEST_PRINTF("currentError %d\n", (int)t.ctx->currentError);
++	ASSERT_EQ((int)t.ctx->currentError, (int)SURVIVE_OK);
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 1);
++	return 0;
++}
 diff --git a/src/test_cases/mock_libusb.c b/src/test_cases/mock_libusb.c
 new file mode 100644
-index 0000000..149bbc0
+index 0000000..9408056
 --- /dev/null
 +++ b/src/test_cases/mock_libusb.c
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,122 @@
 +/* Fake libusb for driver_vive_transfer_test.c, which compiles driver_vive.c into the test and drives its
 + * libusb transfer callback (handle_transfer) without hardware. The real libusb must NOT be linked into that
 + * test: these are the only definitions the linker may see.
@@ -300,8 +344,19 @@ index 0000000..149bbc0
 +int mock_libusb_free_transfer_calls = 0;
 +int mock_libusb_clear_halt_calls = 0;
 +unsigned char mock_libusb_clear_halt_last_endpoint = 0;
++/* 'H' per libusb_clear_halt and 'S' per libusb_submit_transfer, in call order. */
++char mock_libusb_call_log[256];
++
++static void log_call(char c) {
++	size_t n = strlen(mock_libusb_call_log);
++	if (n + 1 < sizeof(mock_libusb_call_log)) {
++		mock_libusb_call_log[n] = c;
++		mock_libusb_call_log[n + 1] = 0;
++	}
++}
 +
 +void mock_libusb_reset(void) {
++	mock_libusb_call_log[0] = 0;
 +	mock_libusb_submit_transfer_calls = 0;
 +	mock_libusb_submit_transfer_result = 0;
 +	mock_libusb_cancel_transfer_calls = 0;
@@ -353,6 +408,7 @@ index 0000000..149bbc0
 +int libusb_clear_halt(libusb_device_handle *dev_handle, unsigned char endpoint) {
 +	mock_libusb_clear_halt_calls++;
 +	mock_libusb_clear_halt_last_endpoint = endpoint;
++	log_call('H');
 +	return 0;
 +}
 +
@@ -367,6 +423,7 @@ index 0000000..149bbc0
 +}
 +int libusb_submit_transfer(struct libusb_transfer *transfer) {
 +	mock_libusb_submit_transfer_calls++;
++	log_call('S');
 +	return mock_libusb_submit_transfer_result;
 +}
 +int libusb_cancel_transfer(struct libusb_transfer *transfer) {
