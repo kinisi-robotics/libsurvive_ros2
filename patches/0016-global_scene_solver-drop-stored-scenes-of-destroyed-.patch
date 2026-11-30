@@ -1,0 +1,119 @@
+From b92d3039d0611e46a8391ecd8cdb66e585853d32 Mon Sep 17 00:00:00 2001
+From: Jonathan Steffan <jsteffan@fedoraproject.org>
+Date: Sun, 18 Oct 2026 09:54:49 -0600
+Subject: [PATCH 16/16] global_scene_solver: drop stored scenes of destroyed
+ objects; clamp the scene ring
+
+Two upstream commits, carried as one because the first alone is broken
+(its compaction paired objects with another slot's data and reset the
+ring counter; upstream fixed that in the second).
+
+f23d298: add_scenes: clean up old scenes after tracker was turned off and on again.
+
+The cleanup added in f23d298 compacted scenes by copying only the .so
+pointer, pairing objects with another slot's pose/measurements, and reset
+scenes_cnt (a ring counter) on every call. This made the global solve
+diverge and broke the lh2_test_cal.pcap.gz_pcap and haagh-tracking2.rec.gz
+tests.
+
+Compact by swapping whole entries, scan only the filled slots (clamping
+the unbounded ring counter), and touch scenes_cnt only when a scene was
+removed. Factor the liveness check into scene_object_alive(), and use the
+clamped count in run_optimization() so the auto-floor and SPHERE loops
+cannot read past scenes[] once the ring has wrapped.
+
+What breaks without it, on our setup:
+- scenes_cnt is an unbounded ring counter, but run_optimization's
+  auto-floor and SPHERE loops iterate to scenes_cnt over the 32-entry
+  scenes[] array. Once more than 32 scenes have been stored, a
+  successful solve reads past the array: the floor offset can be taken
+  from garbage, and the SPHERE loop dereferences a garbage
+  SurviveObject pointer.
+- A tracker that is closed and reopened (USB reopen after its IMU goes
+  silent, unplug and replug) gets a new SurviveObject; scenes stored for
+  the old one keep a pointer to freed memory, and the next solve uses
+  it.
+
+Carried by libsurvive_ros2: the global scene solver runs during every
+per-session calibration on the UMI rig.
+
+Upstream: https://github.com/collabora/libsurvive/commit/f23d298e6f0e69746eae1b7cf847e269d61e35f9
+and https://github.com/collabora/libsurvive/commit/44e9a2933918d555d9d20e4efc6faf35bf5ee29b
+(the second fixes the test failures in
+https://github.com/collabora/libsurvive/issues/367; both on
+master after our pin 32cf62c). Drop when the pin includes both.
+---
+ src/driver_global_scene_solver.c | 37 ++++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/driver_global_scene_solver.c b/src/driver_global_scene_solver.c
+index 9ee75c7..ff315ee 100644
+--- a/src/driver_global_scene_solver.c
++++ b/src/driver_global_scene_solver.c
+@@ -54,6 +54,16 @@ STRUCT_CONFIG_SECTION(global_scene_solver)
+ 	STRUCT_CONFIG_ITEM("gss-auto-floor-height", "Automatically use the lowest position to set the floor offset", 1, t->auto_floor)
+ END_STRUCT_CONFIG_SECTION(global_scene_solver)
+ 
++static bool scene_object_alive(SurviveContext *ctx, const SurviveObject *so, const SurviveObject *candidate) {
++	if (candidate == so)
++		return true;
++	for (int i = 0; i < ctx->objs_ct; i++) {
++		if (candidate == ctx->objs[i])
++			return true;
++	}
++	return false;
++}
++
+ static size_t add_scenes(struct global_scene_solver *gss, SurviveObject *so) {
+ 	size_t rtn = 0;
+ 	SurviveContext *ctx = so->ctx;
+@@ -62,6 +72,29 @@ static size_t add_scenes(struct global_scene_solver *gss, SurviveObject *so) {
+ 
+ 	SurviveSensorActivations *activations = &so->activations;
+ 
++	// Drop stored scenes whose SurviveObject no longer exists (e.g. a tracker that was turned off and on again).
++	size_t stored = gss->scenes_cnt < GSS_NUM_STORED_SCENES ? gss->scenes_cnt : GSS_NUM_STORED_SCENES;
++	size_t kept = 0;
++	for (size_t i = 0; i < stored; i++) {
++		bool invalid = !scene_object_alive(ctx, so, gss->scenes[i].so);
++
++		if (invalid) {
++			SV_WARN("in GlobalSceneSolver: deleted scene %d with SurviveObject at address %p", (int)i,
++					(void *)gss->scenes[i].so);
++			gss->scenes[i].so = NULL;
++		} else {
++			if (kept != i) {
++				struct PoserDataGlobalScene tmp = gss->scenes[kept];
++				gss->scenes[kept] = gss->scenes[i];
++				gss->scenes[i] = tmp;
++			}
++			kept++;
++		}
++	}
++	// Only touch the ring position when something was actually removed
++	if (kept != stored)
++		gss->scenes_cnt = kept;
++
+ 	struct PoserDataGlobalScene *scene = &gss->scenes[gss->scenes_cnt % GSS_NUM_STORED_SCENES];
+ 
+ 	scene->pose = so->OutPoseIMU;
+@@ -146,14 +179,14 @@ static bool run_optimization(global_scene_solver *gss) {
+ 	if(success) {
+ 		if(gss->auto_floor) {
+ 			FLT min_z = gss->ctx->floor_offset;
+-			for (int i = 0; i < gss->scenes_cnt; i++) {
++			for (int i = 0; i < pgss.scenes_cnt; i++) {
+ 				min_z = linmath_min(min_z, gss->scenes[i].pose.Pos[2]);
+ 			}
+ 			if (isfinite(min_z))
+ 				survive_set_floor_offset(gss->ctx, min_z);
+ 		}
+ 
+-		for (int i = 0; i < gss->scenes_cnt; i++) {
++		for (int i = 0; i < pgss.scenes_cnt; i++) {
+ 			SurvivePose p = gss->scenes[i].pose;
+ 
+ 			if (!quatiszero(p.Rot)) {
+-- 
+2.53.0
+
