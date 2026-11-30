@@ -112,9 +112,15 @@ arrived) for `wedge_restart_after_s` after at least `wedge_restart_min_relocks` 
 exits with status 75. **It never restarts while another tracker is light-tracked**: a restart re-enumerates
 every device, so it would cut a working tracker for one that may just be in the dark (a hand not in use, a
 gripper face down). With every tracker dark (base stations off, all covered), it still restarts every
-`wedge_restart_after_s`. Set `wedge_restart_after_s <= 0` to disable. `--record <path>` in `driver_args` is
-rewritten to `<path>.<YYYYmmdd-HHMMSS>` per start so a respawn does not truncate the recording of the run that
-restarted.
+`wedge_restart_after_s`. Set `wedge_restart_after_s <= 0` to disable.
+
+**Recordings, timers and topics.** `--record <path>` in `driver_args` gets a per-start stamp before the file's
+extensions (`run.rec.gz` becomes `run.<YYYYmmdd-HHMMSS>.rec.gz`), so a respawn does not truncate the recording of
+the run that restarted, and a `.gz` name is still compressed by libsurvive. The diagnostics, lighthouse and
+watchdog timers run on the steady clock, so a wall-clock step cannot silence them. A base station's static
+transform is published only once its pose is solved (an unsolved one is all zeros, which tf2 rejects). IMU
+messages carry no orientation (`orientation_covariance[0] = -1`, REP 145), and the node's IMU hook passes every
+sample on to the hook installed before it (the global scene solver's, while calibrating).
 
 # Installation instructions
 

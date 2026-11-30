@@ -47,23 +47,24 @@ constexpr double SI_GRAVITY = 9.80665;
 // driver here, so the IMU callback can push data to it.
 libsurvive_ros2::Component * _singleton = nullptr;
 
+static imu_process_func _prev_imu_fn = nullptr;
+
 static void imu_func(
   SurviveObject * so, int mask, const FLT * accelgyromag, uint32_t rawtime, int id)
 {
-  if (_singleton) {
+  // libsurvive's own processing first, through whatever hook was installed
+  // before ours (the global scene solver's while calibrating).
+  if (_prev_imu_fn) {
+    _prev_imu_fn(so, mask, accelgyromag, rawtime, id);
+  } else {
     survive_default_imu_process(so, mask, accelgyromag, rawtime, id);
+  }
+  if (_singleton) {
     FLT timecode = SurviveSensorActivations_runtime(
       &so->activations, so->activations.last_imu) / FLT(1e6);
-    sensor_msgs::msg::Imu imu_msg;
-    imu_msg.header.frame_id = std::string(so->serial_number) + "_imu";
-    imu_msg.header.stamp = _singleton->get_ros_time("inertial", timecode);
-    imu_msg.angular_velocity.x = accelgyromag[3];
-    imu_msg.angular_velocity.y = accelgyromag[4];
-    imu_msg.angular_velocity.z = accelgyromag[5];
-    imu_msg.linear_acceleration.x = accelgyromag[0] * SI_GRAVITY;
-    imu_msg.linear_acceleration.y = accelgyromag[1] * SI_GRAVITY;
-    imu_msg.linear_acceleration.z = accelgyromag[2] * SI_GRAVITY;
-    _singleton->publish_imu(imu_msg);
+    _singleton->publish_imu(
+      libsurvive_ros2::make_imu_message(
+        so->serial_number, accelgyromag, _singleton->get_ros_time("inertial", timecode)));
     _singleton->record_imu(so->serial_number);
   }
 }
@@ -150,6 +151,34 @@ static void ros_from_pose(
 namespace libsurvive_ros2
 {
 
+sensor_msgs::msg::Imu make_imu_message(
+  const std::string & serial, const FLT * accelgyromag, const rclcpp::Time & stamp)
+{
+  sensor_msgs::msg::Imu imu_msg;
+  imu_msg.header.frame_id = serial + "_imu";
+  imu_msg.header.stamp = stamp;
+  // No orientation estimate (REP 145); the covariances stay 0: unknown.
+  imu_msg.orientation_covariance[0] = -1.0;
+  imu_msg.angular_velocity.x = accelgyromag[3];
+  imu_msg.angular_velocity.y = accelgyromag[4];
+  imu_msg.angular_velocity.z = accelgyromag[5];
+  imu_msg.linear_acceleration.x = accelgyromag[0] * SI_GRAVITY;
+  imu_msg.linear_acceleration.y = accelgyromag[1] * SI_GRAVITY;
+  imu_msg.linear_acceleration.z = accelgyromag[2] * SI_GRAVITY;
+  return imu_msg;
+}
+
+void install_imu_hook(SurviveContext * ctx)
+{
+  _prev_imu_fn = survive_install_imu_fn(ctx, imu_func);
+}
+
+bool lighthouse_pose_solved(const SurviveSimpleObject * lighthouse)
+{
+  const BaseStationData * bsd = survive_simple_get_bsd(lighthouse);
+  return bsd != nullptr && bsd->PositionSet;
+}
+
 bool drain_simple_events(
   SurviveSimpleContext * actx, const std::function<void(const SurviveSimpleEvent &)> & handle,
   std::size_t max_events)
@@ -184,6 +213,7 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("tracking_frame", tracking_frame_);
   this->declare_parameter("lighthouse_rate", 4.0);
   this->get_parameter("lighthouse_rate", lighthouse_rate_);
+  lighthouse_gate_ = PeriodicGate(lighthouse_rate_);
 
   // Setup topic for IMU.
   std::string imu_topic;
@@ -213,6 +243,7 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("capture_light_residual", capture_light_residual_);
   this->declare_parameter("diagnostics_rate", 10.0);
   this->get_parameter("diagnostics_rate", diagnostics_rate_);
+  diagnostics_gate_ = PeriodicGate(diagnostics_rate_ > 0.0 ? 1.0 / diagnostics_rate_ : 0.0);
   this->declare_parameter("diagnostics_topic", "diagnostics");
   this->get_parameter("diagnostics_topic", diagnostics_topic);
   diagnostics_publisher_ =
@@ -317,7 +348,7 @@ Component::Component(const rclcpp::NodeOptions & options)
 
   // Setup callback for reading IMU data.
   SurviveContext * ctx = survive_simple_get_ctx(actx_);
-  survive_install_imu_fn(ctx, imu_func);
+  install_imu_hook(ctx);
 
   // Capture the smoothed optical residual via the datalog hook; it is exposed on
   // no other interface. Installing the hook makes every SV_DATA_LOG site fire the
@@ -710,14 +741,6 @@ void Component::publish_diagnostics()
       status.hardware_id = serial;
       status.name = "libsurvive/tracker/" + serial;
 
-      // Age since this tracker's pose was last broadcast, in ROS time (set in
-      // the work loop on each PoseUpdateEvent). Infinity until the first pose.
-      double pose_age_s = std::numeric_limits<double>::infinity();
-      const auto seen = last_pose_time_.find(serial);
-      if (seen != last_pose_time_.end()) {
-        pose_age_s = (this->now() - seen->second).seconds();
-      }
-
       // record_light_residual() keys by so->serial_number (datalog thread), and
       // survive_simple_serial_number() returns that same field for trackers, so
       // `serial` is the identical key — use it for a single, consistent source.
@@ -735,6 +758,9 @@ void Component::publish_diagnostics()
       if (hs != health.end()) {
         snap = hs->second;
       }
+      // Since this tracker's pose was last broadcast, on the steady clock.
+      // Infinity until the first pose.
+      const double pose_age_s = snap.pose_age_s;
       if (!state.connected) {
         snap.pose_source = "none";
         status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
@@ -793,6 +819,9 @@ void Component::publish_diagnostics()
 
 void Component::publish_lighthouse_tf(const SurviveSimpleObject * lighthouse)
 {
+  if (!lighthouse_pose_solved(lighthouse)) {
+    return;  // not solved yet: its pose is all zeros
+  }
   SurvivePose pose = {};
   auto timecode = survive_simple_object_get_latest_pose(lighthouse, &pose);
   if (timecode > 0) {
@@ -831,10 +860,7 @@ void Component::handle_event(const SurviveSimpleEvent & event)
           pose_msg.child_frame_id = survive_simple_serial_number(pose_event->object);
           ros_from_pose(&pose_msg.transform, pose);
           tf_broadcaster_->sendTransform(pose_msg);
-          // Stamp pose freshness in ROS time at receive — robust to
-          // libsurvive's internal clock bases. Read by publish_diagnostics
-          // (same worker thread, so no lock needed).
-          last_pose_time_[pose_msg.child_frame_id] = this->now();
+          // Pose freshness on the steady clock, at publish time.
           {
             std::lock_guard<std::mutex> lock(health_mutex_);
             health_for(pose_msg.child_frame_id).on_pose(mono_now());
@@ -915,10 +941,11 @@ void Component::work()
     running = drain_simple_events(
       actx_, [this](const SurviveSimpleEvent & event) {handle_event(event);});
 
-    // Re-send every lighthouse's static transform every lighthouse_rate seconds.
-    auto time_now = this->get_clock()->now();
-    if (time_now.seconds() - last_base_station_update_.seconds() > lighthouse_rate_) {
-      last_base_station_update_ = time_now;
+    // Re-send every solved lighthouse's static transform every lighthouse_rate
+    // seconds. This and the gates below run on the steady clock: a wall-clock
+    // step back (chrony) used to silence them for as long as the step.
+    const double mono_s = mono_now();
+    if (lighthouse_gate_.due(mono_s)) {
       for (const SurviveSimpleObject * it = survive_simple_get_first_object(actx_); it != 0;
         it = survive_simple_get_next_object(actx_, it))
       {
@@ -928,26 +955,18 @@ void Component::work()
       }
     }
 
-    // Publish diagnostics at a decimated rate. The loop is event-driven, so gate
-    // on wall-clock seconds (compared as doubles, matching the base-station gate
-    // above) rather than on rclcpp::Time subtraction, which would require matching
-    // clock sources. survive_simple_wait_for_update() wakes at least every 100 ms
-    // (its condvar timeout) even when no events arrive, so a stalled/lost tracker
-    // still gets diagnostics published at up to ~10 Hz — reporting the degradation
-    // (rising pose_age_s) rather than looking like a dead node. A diagnostics_rate
-    // above ~10 Hz is therefore capped by that wake interval during event starvation.
-    if (publish_diagnostics_ && diagnostics_rate_ > 0.0) {
-      const double now_s = this->get_clock()->now().seconds();
-      if (now_s - last_diag_update_s_ >= 1.0 / diagnostics_rate_) {
-        last_diag_update_s_ = now_s;
-        publish_diagnostics();
-      }
+    // Publish diagnostics at a decimated rate. survive_simple_wait_for_update()
+    // wakes at least every 100 ms (its condvar timeout) even when no events
+    // arrive, so a stalled/lost tracker still gets diagnostics published at up
+    // to ~10 Hz — reporting the degradation (rising pose_age_s) rather than
+    // looking like a dead node. A diagnostics_rate above ~10 Hz is therefore
+    // capped by that wake interval during event starvation.
+    if (publish_diagnostics_ && diagnostics_rate_ > 0.0 && diagnostics_gate_.due(mono_s)) {
+      publish_diagnostics();
     }
 
     // Restart watchdogs, at most every 100 ms and whatever publish_diagnostics says.
-    const double mono_s = mono_now();
-    if (mono_s - last_watchdog_s_ >= 0.1) {
-      last_watchdog_s_ = mono_s;
+    if (watchdog_gate_.due(mono_s)) {
       check_watchdogs();
     }
   }
