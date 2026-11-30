@@ -27,6 +27,7 @@
 #include <os_generic.h>
 
 // C++ system
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -72,9 +73,32 @@ public:
   void record_sweep_hit(const std::string & serial, int lh);
   void record_solved_sweep(const std::string & serial, int lh);
   void record_light_integrated(const std::string & serial);
+  // An IMU sample from a tracker, and libsurvive destroying a tracker's device
+  // (unplug, bus reset, reopen). Both run on libsurvive's poll thread.
+  void record_imu(const std::string & serial);
+  void record_disconnect(const std::string & serial);
 
 private:
   void work();
+
+  // A tracker as libsurvive's simple API lists it. A device libsurvive destroyed
+  // stays listed with no SurviveObject behind it (patches/0020): connected is
+  // false and the SurviveObject fields are zero. A replugged device is listed
+  // again under the same serial, and the live one wins.
+  struct TrackerState
+  {
+    bool connected = false;
+    double pose_confidence = 0.0;
+    bool charging = false;
+    int charge = 0;
+    int relocks = 0;
+  };
+  std::map<std::string, TrackerState> tracker_states();
+
+  // Exit for a respawn when a tracker's device is lost or wedged (see
+  // restart_due). Runs on the worker thread, whatever publish_diagnostics says.
+  void check_watchdogs();
+  [[noreturn]] void exit_for_respawn(int exit_code, const std::string & why);
   // Publish per-lighthouse calibration flags and per-tracker pose confidence /
   // optical residual on a diagnostic_msgs/DiagnosticArray for downstream gating.
   void publish_diagnostics();
@@ -91,6 +115,9 @@ private:
   // to a single small topic instead of filtering the array.
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr tracking_status_publisher_;
   std::thread worker_thread_;
+  // Set by the destructor so the worker leaves its loop (a container can unload
+  // the node while ROS keeps running).
+  std::atomic<bool> stopping_{false};
   rclcpp::Time last_base_station_update_;
   std::string tracking_frame_;
   double lighthouse_rate_;
@@ -125,9 +152,12 @@ private:
   // process exits so the launch file can respawn it. <= 0 disables.
   double wedge_restart_after_s_ = 0.0;  // opt-in: the launch file that sets respawn enables it
   int wedge_restart_min_relocks_ = 2;
-  bool wedge_exit_requested_ = false;
+  // A tracker that delivered IMU earlier in this process and has been silent
+  // this long is gone (off the bus, port reset, hung); libsurvive never reopens
+  // it, so the process exits for a respawn. <= 0 disables.
+  double device_lost_restart_after_s_ = 10.0;
   double start_mono_s_ = 0.0;
-  void maybe_exit_for_wedge(const std::string & serial, double hit_age_s, int relocks);
+  double last_watchdog_s_ = 0.0;
 
   // Per-session calibration: the node is launched with --force-calibrate, a
   // monitor calls freeze_calibration once the solve has converged, and this

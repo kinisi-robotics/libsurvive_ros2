@@ -26,6 +26,7 @@
 #include <deque>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace libsurvive_ros2
 {
@@ -62,6 +63,9 @@ public:
     double light_integrated_age_s = std::numeric_limits<double>::infinity();
     // Seconds since the last pose report; +inf if never.
     double pose_age_s = std::numeric_limits<double>::infinity();
+    // Seconds since the last IMU sample; +inf if never. The IMU streams whatever
+    // the light does, so silence here means the device itself is gone or hung.
+    double imu_age_s = std::numeric_limits<double>::infinity();
     // "light": pose is light-corrected; "imu_only": poses flow but no light is
     // being integrated (dead-reckoning); "none": no recent pose at all.
     std::string pose_source = "none";
@@ -78,6 +82,7 @@ public:
   void on_solved_sweep(int lighthouse, double t);
   void on_light_integrated(double t);
   void on_pose(double t);
+  void on_imu(double t);
 
   Snapshot snapshot(double now);
 
@@ -95,11 +100,21 @@ private:
   double last_hit_ = -std::numeric_limits<double>::infinity();
   double last_integrated_ = -std::numeric_limits<double>::infinity();
   double last_pose_ = -std::numeric_limits<double>::infinity();
+  double last_imu_ = -std::numeric_limits<double>::infinity();
 };
 
-// Exit status the node uses when it leaves on purpose because a tracker's light
-// path wedged; the launch file respawns it (respawn=True).
+// Exit statuses the node uses when it leaves on purpose; the launch file
+// respawns it (respawn=True). Values follow sysexits.h.
+// libsurvive's poll thread stopped (any SV_ERROR does that): nothing is tracked
+// any more, so a fresh process is the only way back.
+inline constexpr int kLibsurviveStoppedExitCode = 70;
+// A tracker seen earlier in this process delivers no IMU any more (dropped off
+// the bus, USB port reset, hung): libsurvive never reopens it by itself.
+inline constexpr int kDeviceLostExitCode = 74;
+// A tracker's light path wedged (see wedge_restart_due).
 inline constexpr int kWedgeExitCode = 75;
+// The libsurvive context could not be created (bad driver_args, for example).
+inline constexpr int kInitFailedExitCode = 78;
 
 // True when a tracker should be treated as wedged: IMU poses keep flowing (the
 // driver counts a relock only while IMU arrives without light) but no raw
@@ -108,10 +123,51 @@ inline constexpr int kWedgeExitCode = 75;
 // self-heal has been tried and failed). A tracker that never delivered light
 // since this process started (hit_age_s = +inf) counts from the start: the wedge
 // has been seen to strike on a fresh device open, and the next open cured it.
-// This also fires while the base stations are off — harmless, the node just
-// re-enumerates every after_s. after_s <= 0 disables.
+// Never while another tracker is light-tracked: a restart re-enumerates every
+// device, so it would cut a tracker that works to try to heal one that may just
+// be in the dark (a hand not in use, a gripper face down, base stations off).
+// after_s <= 0 disables.
 bool wedge_restart_due(
-  double hit_age_s, double since_start_s, int relocks, double after_s, int min_relocks);
+  double hit_age_s, double since_start_s, int relocks, double after_s, int min_relocks,
+  bool another_tracker_light_tracked);
+
+// True when a tracker that delivered IMU earlier in this process (imu_age_s
+// finite) has been silent for longer than after_s. after_s <= 0 disables.
+bool device_lost_restart_due(double imu_age_s, double after_s);
+
+// One tracker as the restart watchdog sees it.
+struct TrackerWatch
+{
+  std::string serial;
+  // False once libsurvive destroyed the device (unplug, bus reset) and no new
+  // device with this serial has appeared since.
+  bool connected = true;
+  // Lightcap mode switches the driver re-sent (patches/0003); 0 when unknown.
+  int relocks = 0;
+  TrackingHealth::Snapshot health;
+};
+
+struct RestartPolicy
+{
+  double wedge_after_s = 0.0;
+  int wedge_min_relocks = 2;
+  double device_lost_after_s = 0.0;
+};
+
+// What the watchdog decided: exit_code 0 means keep running.
+struct RestartDecision
+{
+  int exit_code = 0;
+  std::string serial;
+  std::string reason;
+};
+
+// Whether the node should exit for a respawn, given every tracker it knows of.
+// A lost device (device_lost_restart_due) wins over a wedge. A tracker that is
+// lost restarts the node once: the respawned process has not seen it, so it
+// does not watch it until it delivers IMU again.
+RestartDecision restart_due(
+  const std::vector<TrackerWatch> & trackers, double since_start_s, const RestartPolicy & policy);
 
 // Rewrite "--record <path>" in a libsurvive argument string to
 // "--record <path>.<stamp>" so a respawned process does not truncate the file

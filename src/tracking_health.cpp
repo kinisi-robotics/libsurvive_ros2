@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>  // NOLINT(build/include_order): cpplint predates C++20 <format>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,11 @@ void TrackingHealth::on_pose(double t)
   last_pose_ = std::max(last_pose_, t);
 }
 
+void TrackingHealth::on_imu(double t)
+{
+  last_imu_ = std::max(last_imu_, t);
+}
+
 void TrackingHealth::prune(std::deque<double> & q, double now)
 {
   // Events are appended in time order per source, so trimming the front is
@@ -89,6 +95,7 @@ TrackingHealth::Snapshot TrackingHealth::snapshot(double now)
   s.hit_age_s = now - last_hit_;
   s.light_integrated_age_s = now - last_integrated_;
   s.pose_age_s = now - last_pose_;
+  s.imu_age_s = now - last_imu_;
   if (s.pose_age_s > pose_stale_after_s_) {
     s.pose_source = "none";
   } else if (s.light_integrated_age_s > imu_only_after_s_) {
@@ -100,13 +107,61 @@ TrackingHealth::Snapshot TrackingHealth::snapshot(double now)
 }
 
 bool wedge_restart_due(
-  double hit_age_s, double since_start_s, int relocks, double after_s, int min_relocks)
+  double hit_age_s, double since_start_s, int relocks, double after_s, int min_relocks,
+  bool another_tracker_light_tracked)
 {
-  if (after_s <= 0.0) {
+  if (after_s <= 0.0 || another_tracker_light_tracked) {
     return false;
   }
   const double dark_s = std::isfinite(hit_age_s) ? hit_age_s : since_start_s;
   return dark_s > after_s && relocks >= min_relocks;
+}
+
+bool device_lost_restart_due(double imu_age_s, double after_s)
+{
+  return after_s > 0.0 && std::isfinite(imu_age_s) && imu_age_s > after_s;
+}
+
+RestartDecision restart_due(
+  const std::vector<TrackerWatch> & trackers, double since_start_s, const RestartPolicy & policy)
+{
+  RestartDecision decision;
+  for (const auto & t : trackers) {
+    if (device_lost_restart_due(t.health.imu_age_s, policy.device_lost_after_s)) {
+      decision.exit_code = kDeviceLostExitCode;
+      decision.serial = t.serial;
+      decision.reason = std::format(
+        "no IMU for {:.1f} s{} — the device is gone from the bus or hung, and libsurvive does "
+        "not reopen it by itself", t.health.imu_age_s,
+        t.connected ? "" : " (libsurvive closed it: unplugged or reset)");
+      return decision;
+    }
+  }
+  for (const auto & t : trackers) {
+    if (!t.connected) {
+      continue;
+    }
+    bool another_light = false;
+    for (const auto & other : trackers) {
+      another_light = another_light ||
+        (&other != &t && other.connected && other.health.pose_source == "light");
+    }
+    if (wedge_restart_due(
+        t.health.hit_age_s, since_start_s, t.relocks, policy.wedge_after_s,
+        policy.wedge_min_relocks, another_light))
+    {
+      const bool never = !std::isfinite(t.health.hit_age_s);
+      decision.exit_code = kWedgeExitCode;
+      decision.serial = t.serial;
+      decision.reason = std::format(
+        "IMU streaming but no lightcap for {:.1f} s{} despite {} lightcap relocks, and no other "
+        "tracker is light-tracked — the tracker's light path looks wedged (USB/firmware)",
+        never ? since_start_s : t.health.hit_age_s, never ? " (none since start)" : "",
+        t.relocks);
+      return decision;
+    }
+  }
+  return decision;
 }
 
 std::string stamp_record_path(const std::string & driver_args, const std::string & stamp)
@@ -168,5 +223,3 @@ std::string frozen_driver_args(const std::string & driver_args, bool marker_exis
   return out;
 }
 }  // namespace libsurvive_ros2
-
-
