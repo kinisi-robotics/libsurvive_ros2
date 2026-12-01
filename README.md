@@ -74,7 +74,7 @@ nothing, when no base station is solved, when fewer than `expected_lighthouses` 
 are, or when the file cannot be written; the message names the stations seen but not solved. It also returns
 `success=false` when the calibration froze but the marker file could not be written, since a respawn would then
 solve from scratch again. A calibration that is already frozen returns `success=true` with a message that starts
-with `already frozen`, and writes the marker first if it is configured and missing.
+with `already frozen`, and also writes the marker if it is configured and missing.
 
 **Occlusion self-heal.** A tracker that loses all light for `light_relock_timeout_s` (default 3 s) while
 still reporting IMU gets the lightcap mode switch re-sent by the driver — the same USB feature report a
