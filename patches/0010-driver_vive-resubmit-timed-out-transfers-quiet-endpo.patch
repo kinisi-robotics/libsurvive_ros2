@@ -1,4 +1,4 @@
-From 13126faa7f53671e340383df0ec34e07e365aa03 Mon Sep 17 00:00:00 2001
+From fba87b96f35215a117a0c15b044f95516f3ce3e4 Mon Sep 17 00:00:00 2001
 From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:57:48 +0000
 Subject: [PATCH 10/11] driver_vive: resubmit timed-out transfers; quiet
@@ -25,8 +25,11 @@ RF receivers' combined endpoint) count toward "Device turned off". With
 button change on the buttons endpoint) would close and reopen a healthy
 tracker, destroying its SurviveObject. The lightcap and buttons
 endpoints of wired devices are resubmitted without counting. The IMU
-endpoint keeps the 3-strike rule as the liveness signal. A failed
-resubmit is now logged instead of silently dropping the endpoint.
+endpoint keeps the 3-strike rule as the liveness signal. A timed-out
+transfer's resubmit restarts the submit-latency clock like the normal
+path does. A failed resubmit is logged and closes and reopens the device
+("Device turned off" path) instead of silently dropping the endpoint,
+which would leave the tracker half alive.
 
 Also from #378: clear the halt condition before retrying a
 LIBUSB_TRANSFER_STALL, or the retry stalls again.
@@ -42,14 +45,14 @@ changed so quiet endpoints do not count toward "Device turned off"
 "T20 Device turned off" family). Drop when upstream resubmits timed-out
 transfers without reopening a tracker that is only in the dark.
 ---
- src/driver_vive.libusb.h | 52 +++++++++++++++++++++++++++++++++-------
- 1 file changed, 44 insertions(+), 8 deletions(-)
+ src/driver_vive.libusb.h | 56 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 48 insertions(+), 8 deletions(-)
 
 diff --git a/src/driver_vive.libusb.h b/src/driver_vive.libusb.h
-index 91d1688..f7a5afc 100644
+index 91d1688..64b01fd 100644
 --- a/src/driver_vive.libusb.h
 +++ b/src/driver_vive.libusb.h
-@@ -224,25 +224,61 @@ static void survive_disconnect_device(SurviveUSBInterface *iface) {
+@@ -224,25 +224,65 @@ static void survive_disconnect_device(SurviveUSBInterface *iface) {
  	}
  	usbInfo->request_disconnect = true;
  }
@@ -99,12 +102,16 @@ index 91d1688..f7a5afc 100644
 +
 +		/* A timed-out transfer is no longer in flight and nothing else resubmits it: without this the endpoint
 +		   never completes again, which is how ~1 s of total occlusion used to stop a wired tracker's light data
-+		   for the rest of the process while its IMU kept streaming. */
++		   for the rest of the process while its IMU kept streaming. Restart the latency clock as the normal path
++		   does, or the next completion's submit-to-callback latency includes the whole timed-out wait. */
++		iface->last_submit_time = OGGetAbsoluteTimeUS();
 +		int rc = libusb_submit_transfer(transfer);
 +		if (rc) {
++			/* The endpoint is dead until the device is opened again: close and reopen it rather than only dropping
++			   this endpoint, which would leave the tracker half alive (IMU without light, or the reverse). */
 +			SV_WARN("%f %s Could not resubmit %s after a timeout: %d (%s)", survive_run_time(ctx),
 +					survive_colorize_codename(iface->assoc_obj), iface->hname, rc, libusb_error_name(rc));
-+			goto shutdown;
++			goto object_turned_off;
 +		}
 +		return;
  	}

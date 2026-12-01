@@ -1,4 +1,4 @@
-From 4ef1cbdf354e307777f2429319ddfc33f585abf9 Mon Sep 17 00:00:00 2001
+From 236e688230e246f0a5b3850ee1197b5147361df6 Mon Sep 17 00:00:00 2001
 From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:59:30 +0000
 Subject: [PATCH 11/11] test_cases: cover the libusb transfer callback with a
@@ -12,11 +12,14 @@ handle_transfer() for a wired Tracker 3.0 with no hardware:
   armed, never counting toward "Device turned off";
 - an IMU timeout below the threshold is resubmitted, and the third in a
   row reopens the device, with the close deferred to the poll loop;
+- survive_vive_usb_poll then cancels the transfers still in flight, and
+  the last cancelled completion requests the final close;
 - a STALL clears the halt before the retry;
 - a resubmitted transfer is not freed, error_count counts each error
   once, and the eleventh error disconnects without calling back into
   libusb from the callback;
-- a failed resubmit after a timeout releases the transfer;
+- a failed resubmit after a timeout releases the transfer, restarts the
+  latency clock and closes and reopens the device;
 - attaching an endpoint clears its halt before the first submit
   (upstream 08b0d8c);
 - an unknown lightcap report id does not set an error that stops the
@@ -27,9 +30,9 @@ libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
 kinisi_ros builds and runs it with Bazel. Drop with them.
 ---
  src/test_cases/CMakeLists.txt              |   7 +
- src/test_cases/driver_vive_transfer_test.c | 256 +++++++++++++++++++++
- src/test_cases/mock_libusb.c               | 122 ++++++++++
- 3 files changed, 385 insertions(+)
+ src/test_cases/driver_vive_transfer_test.c | 302 +++++++++++++++++++++
+ src/test_cases/mock_libusb.c               | 122 +++++++++
+ 3 files changed, 431 insertions(+)
  create mode 100644 src/test_cases/driver_vive_transfer_test.c
  create mode 100644 src/test_cases/mock_libusb.c
 
@@ -53,10 +56,10 @@ index 3e376e5..7fa8049 100644
      list(APPEND SURVIVE_TESTS_EXE test-${test})
 diff --git a/src/test_cases/driver_vive_transfer_test.c b/src/test_cases/driver_vive_transfer_test.c
 new file mode 100644
-index 0000000..efbb034
+index 0000000..7961920
 --- /dev/null
 +++ b/src/test_cases/driver_vive_transfer_test.c
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,302 @@
 +/* Tests for the libusb transfer callback, handle_transfer() in driver_vive.libusb.h, on a wired Tracker 3.0
 + * (T20, 28de:2300: IMU, lightcap and buttons on separate interrupt endpoints).
 + *
@@ -71,7 +74,9 @@ index 0000000..efbb034
 + *   "Device turned off"; the IMU endpoint keeps the 3-strike rule.
 + * - A STALL clears the halt before the retry (#378).
 + * - A successfully resubmitted transfer is not freed, and error_count counts each error once (#372/#383).
-+ * - Closing the device is deferred out of the callback: no libusb_cancel_transfer from inside it (#372/#383).
++ * - Closing the device is deferred out of the callback: no libusb_cancel_transfer from inside it (#372/#383), and
++ *   survive_vive_usb_poll then cancels the remaining transfers; their completions request the final close.
++ * - A failed resubmit after a timeout closes and reopens the device instead of dropping only that endpoint.
 + * - Attaching an endpoint clears its halt before the first submit (upstream 08b0d8c).
 + * - An unknown lightcap report id is a warning, not an SV_ERROR that stops the poll thread (upstream 3388071).
 + */
@@ -270,13 +275,57 @@ index 0000000..efbb034
 +	struct test_tracker t;
 +	ASSERT_EQ(open_tracker(&t), 0);
 +
++	t.lightcap->last_submit_time = 0;
 +	mock_libusb_submit_transfer_result = LIBUSB_ERROR_NO_DEVICE;
 +	complete(t.lightcap, LIBUSB_TRANSFER_TIMED_OUT);
 +
++	TEST_PRINTF("reopen %d, disconnect %d, frees %d\n", (int)t.usbInfo.request_reopen,
++				(int)t.usbInfo.request_disconnect, mock_libusb_free_transfer_calls);
 +	ASSERT_EQ(mock_libusb_submit_transfer_calls, 1);
 +	ASSERT_EQ(mock_libusb_free_transfer_calls, 1);
 +	ASSERT_EQ(t.lightcap->transfer == 0, 1);
 +	ASSERT_EQ((int)t.usbInfo.active_transfers, 2);
++	/* The resubmit restarted the submit-latency clock, as the normal completion path does. */
++	ASSERT_EQ(t.lightcap->last_submit_time != 0, 1);
++	/* A dead endpoint means the device has to be opened again: close it and reopen it, rather than leave the
++	   tracker running with its light endpoint gone. */
++	ASSERT_EQ((int)t.usbInfo.request_reopen, 1);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 1);
++	ASSERT_EQ((int)t.imu->shutdown, 1);
++	ASSERT_EQ((int)t.buttons->shutdown, 1);
++	return 0;
++}
++
++TEST(ViveTransfer, PollLoopClosesDeviceAfterCallbackRequest) {
++	struct test_tracker t;
++	ASSERT_EQ(open_tracker(&t), 0);
++	t.sv.udev[0] = &t.usbInfo;
++	t.sv.udev_cnt = 1;
++
++	/* The IMU goes silent: the callback only marks the device for disconnect. */
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	complete(t.imu, LIBUSB_TRANSFER_TIMED_OUT);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 1);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 0);
++
++	/* The poll loop closes it off-callback: the two transfers still in flight are cancelled. */
++	survive_vive_usb_poll(t.ctx, &t.sv);
++	TEST_PRINTF("after poll: cancels %d, disconnect %d, close %d, active %d\n", mock_libusb_cancel_transfer_calls,
++				(int)t.usbInfo.request_disconnect, (int)t.usbInfo.request_close, (int)t.usbInfo.active_transfers);
++	ASSERT_EQ(mock_libusb_cancel_transfer_calls, 2);
++	ASSERT_EQ((int)t.usbInfo.request_disconnect, 0);
++	ASSERT_EQ((int)t.usbInfo.request_close, 0);
++	ASSERT_EQ((int)t.sv.udev_cnt, 1);
++
++	/* libusb then completes the cancelled transfers; the last one asks the poll loop to finish the close. */
++	complete(t.lightcap, LIBUSB_TRANSFER_CANCELLED);
++	ASSERT_EQ((int)t.usbInfo.request_close, 0);
++	complete(t.buttons, LIBUSB_TRANSFER_CANCELLED);
++	ASSERT_EQ((int)t.usbInfo.active_transfers, 0);
++	ASSERT_EQ((int)t.usbInfo.request_close, 1);
++	ASSERT_EQ(mock_libusb_free_transfer_calls, 3);
++	ASSERT_EQ(mock_libusb_submit_transfer_calls, 2);
 +	return 0;
 +}
 +
