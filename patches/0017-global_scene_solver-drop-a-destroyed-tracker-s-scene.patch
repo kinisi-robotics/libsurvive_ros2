@@ -1,0 +1,196 @@
+From 8a09a65982b1c92551247f4767b36fe7baad2b57 Mon Sep 17 00:00:00 2001
+From: Brennand Pierce <bren@bearrobotics.ai>
+Date: Tue, 1 Dec 2026 01:03:26 +0000
+Subject: [PATCH 17/18] global_scene_solver: drop a destroyed tracker's scenes
+ when it is destroyed
+
+Patch 0016 drops stored scenes whose SurviveObject is no longer in
+ctx->objs, and only in add_scenes(), i.e. when a new scene comes in.
+Both halves fail:
+
+- A tracker unplugged or reopened after its last scene left that scene
+  pointing at freed memory until the next addition, and a solve in
+  between (threaded solver, OOTX, the delayed solve) read it.
+- Liveness by pointer is wrong anyway. A reopen frees the SurviveObject
+  and callocs one of the same size on the same thread, so glibc often
+  hands back the same block, and the stale scenes look alive. The new
+  object is in ctx->objs before its config loads (no sensor locations),
+  so a solve then crashes in the optimizer; if another tracker takes the
+  address, the old scenes are solved with its geometry.
+
+Install a disconnect hook (chained, as the simple API does) that, under
+scenes_lock, drops the scenes of the object being destroyed:
+survive_destroy_device() calls it before freeing. Lock order is the
+context lock, then scenes_lock, as in run_optimization(). The
+pointer-liveness prune and scene_object_alive() are removed; the ring
+clamp from 0016 stays.
+
+survive_close() destroys the devices after closing the drivers, so the
+hook still runs then: Close unhooks it when it is the newest disconnect
+hook, and otherwise (the simple API and callers chain after it) leaves
+the driver struct allocated, marked closed, so the hook can still chain.
+
+Also: run_optimization() handed the poser ctx->objs[0] even with no
+object left. It now returns early when ctx->objs is empty.
+
+Carried by libsurvive_ros2 on top of 0016. Drop when upstream drops a
+destroyed object's scenes at destroy time.
+---
+ src/driver_global_scene_solver.c | 85 +++++++++++++++++++++++---------
+ 1 file changed, 61 insertions(+), 24 deletions(-)
+
+diff --git a/src/driver_global_scene_solver.c b/src/driver_global_scene_solver.c
+index ff315ee..5278f75 100644
+--- a/src/driver_global_scene_solver.c
++++ b/src/driver_global_scene_solver.c
+@@ -34,6 +34,9 @@ typedef struct global_scene_solver {
+ 	sync_process_func prior_sync_fn;
+ 	light_pulse_process_func prior_light_pulse;
+ 	ootx_received_process_func prior_ootx_fn;
++	disconnect_process_func prior_disconnect_fn;
++	// Set by DriverRegGlobalSceneSolverClose when it has to leave this struct allocated for disconnect_fn.
++	bool closed;
+ 
+ #define NUM_BINS 5
+ 	int coverage[NUM_GEN2_LIGHTHOUSES][2][NUM_BINS];
+@@ -54,33 +57,15 @@ STRUCT_CONFIG_SECTION(global_scene_solver)
+ 	STRUCT_CONFIG_ITEM("gss-auto-floor-height", "Automatically use the lowest position to set the floor offset", 1, t->auto_floor)
+ END_STRUCT_CONFIG_SECTION(global_scene_solver)
+ 
+-static bool scene_object_alive(SurviveContext *ctx, const SurviveObject *so, const SurviveObject *candidate) {
+-	if (candidate == so)
+-		return true;
+-	for (int i = 0; i < ctx->objs_ct; i++) {
+-		if (candidate == ctx->objs[i])
+-			return true;
+-	}
+-	return false;
+-}
+-
+-static size_t add_scenes(struct global_scene_solver *gss, SurviveObject *so) {
+-	size_t rtn = 0;
+-	SurviveContext *ctx = so->ctx;
+-
+-	survive_long_timecode sensor_time_window = SurviveSensorActivations_stationary_time(&so->activations) / 2;
+-
+-	SurviveSensorActivations *activations = &so->activations;
+-
+-	// Drop stored scenes whose SurviveObject no longer exists (e.g. a tracker that was turned off and on again).
++/* Drops the stored scenes of so, which libsurvive is about to free. Call with scenes_lock held. Liveness is not
++   judged by looking so up in ctx->objs: a reopened tracker is often given the freed object's address back. */
++static void drop_scenes_of(struct global_scene_solver *gss, const SurviveObject *so) {
++	SurviveContext *ctx = gss->ctx;
+ 	size_t stored = gss->scenes_cnt < GSS_NUM_STORED_SCENES ? gss->scenes_cnt : GSS_NUM_STORED_SCENES;
+ 	size_t kept = 0;
+ 	for (size_t i = 0; i < stored; i++) {
+-		bool invalid = !scene_object_alive(ctx, so, gss->scenes[i].so);
+-
+-		if (invalid) {
+-			SV_WARN("in GlobalSceneSolver: deleted scene %d with SurviveObject at address %p", (int)i,
+-					(void *)gss->scenes[i].so);
++		if (gss->scenes[i].so == so) {
++			SV_VERBOSE(10, "GlobalSceneSolver: dropping scene %d of destroyed %s", (int)i, so->codename);
+ 			gss->scenes[i].so = NULL;
+ 		} else {
+ 			if (kept != i) {
+@@ -94,6 +79,15 @@ static size_t add_scenes(struct global_scene_solver *gss, SurviveObject *so) {
+ 	// Only touch the ring position when something was actually removed
+ 	if (kept != stored)
+ 		gss->scenes_cnt = kept;
++}
++
++static size_t add_scenes(struct global_scene_solver *gss, SurviveObject *so) {
++	size_t rtn = 0;
++	SurviveContext *ctx = so->ctx;
++
++	survive_long_timecode sensor_time_window = SurviveSensorActivations_stationary_time(&so->activations) / 2;
++
++	SurviveSensorActivations *activations = &so->activations;
+ 
+ 	struct PoserDataGlobalScene *scene = &gss->scenes[gss->scenes_cnt % GSS_NUM_STORED_SCENES];
+ 
+@@ -169,6 +163,12 @@ static bool run_optimization(global_scene_solver *gss) {
+ 
+ 	OGLockMutex(gss->scenes_lock);
+ 
++	// The poser is handed ctx->objs[0]; with every tracker gone there is none (and nothing to solve).
++	if (gss->ctx->objs_ct == 0) {
++		OGUnlockMutex(gss->scenes_lock);
++		return false;
++	}
++
+ 	PoserDataGlobalScenes pgss = {
+ 		.hdr = {.pt = POSERDATA_GLOBAL_SCENES}, .scenes_cnt = gss->scenes_cnt, .scenes = gss->scenes};
+ 	if (pgss.scenes_cnt > GSS_NUM_STORED_SCENES)
+@@ -294,10 +294,20 @@ static size_t check_object(global_scene_solver *gss, int i, SurviveObject *so) {
+ 
+ static int DriverRegGlobalSceneSolverPoll(struct SurviveContext *ctx, void *driver) { return 0; }
+ 
++static void disconnect_fn(SurviveObject *so);
++
+ static int DriverRegGlobalSceneSolverClose(struct SurviveContext *ctx, void *driver) {
+ 	global_scene_solver *gss = (global_scene_solver *)driver;
+ 	global_scene_solver_detach_config(ctx, driver);
+ 
++	// survive_close destroys the devices after closing the drivers, so disconnect_fn still runs for each. When it is
++	// the newest disconnect hook, unhook it. Otherwise a later hook (the simple API's, a caller's) chains to it, and
++	// this struct must stay allocated for disconnect_fn to find and chain on: it is marked closed and left (a one-off
++	// allocation at shutdown).
++	bool keep_for_hook = ctx->disconnectproc != disconnect_fn;
++	if (!keep_for_hook)
++		survive_install_disconnect_fn(ctx, gss->prior_disconnect_fn);
++
+ 	SV_VERBOSE(10, "Global Scene Solver:");
+ 	SV_VERBOSE(10, "\tScenes:       %8d", (int)gss->scenes_cnt);
+ 	for (int i = 0; i < ctx->activeLighthouses; i++) {
+@@ -324,6 +334,13 @@ static int DriverRegGlobalSceneSolverClose(struct SurviveContext *ctx, void *dri
+ 	free(gss->last_capture_time);
+ 	for (int i = 0; i < GSS_NUM_STORED_SCENES; i++) {
+ 		free(gss->scenes[i].meas);
++		gss->scenes[i].meas = 0;
++		gss->scenes[i].so = 0;
++	}
++	gss->scenes_cnt = 0;
++	if (keep_for_hook) {
++		gss->closed = true;
++		return 0;
+ 	}
+ 	free(driver);
+ 	return 0;
+@@ -372,6 +389,24 @@ global_scene_solver *global_scene_solver_init(global_scene_solver *driver, Survi
+ 	return driver;
+ }
+ 
++// libsurvive calls this right before it frees a device's SurviveObject (survive_destroy_device: unplug, USB reset, a
++// reopen, shutdown). Forget its scenes now: a reopened tracker is often given the same address back, and a scene of
++// the old object would then be solved with the new one, whose geometry may not even be loaded yet.
++static void disconnect_fn(SurviveObject *so) {
++	global_scene_solver *gss =
++		(global_scene_solver *)survive_get_driver_by_closefn(so->ctx, DriverRegGlobalSceneSolverClose);
++	if (gss == 0)
++		return;
++	if (!gss->closed) {
++		// Lock order as run_optimization: the context lock (held by the caller), then scenes_lock.
++		OGLockMutex(gss->scenes_lock);
++		drop_scenes_of(gss, so);
++		OGUnlockMutex(gss->scenes_lock);
++	}
++	if (gss->prior_disconnect_fn)
++		gss->prior_disconnect_fn(so);
++}
++
+ static void ootx_recv(struct SurviveContext *ctx, uint8_t bsd_idx) {
+ 	global_scene_solver *gss =
+ 		(global_scene_solver *)survive_get_driver_by_closefn(ctx, DriverRegGlobalSceneSolverClose);
+@@ -435,6 +470,8 @@ int DriverRegGlobalSceneSolver(SurviveContext *ctx) {
+ 	}
+ 
+ 	survive_add_driver(ctx, driver, DriverRegGlobalSceneSolverPoll, DriverRegGlobalSceneSolverClose);
++	// After survive_add_driver, so disconnect_fn always finds the driver it chains from.
++	driver->prior_disconnect_fn = survive_install_disconnect_fn(ctx, disconnect_fn);
+ 	return SURVIVE_DRIVER_PASSIVE;
+ }
+ 
+-- 
+2.53.0
+

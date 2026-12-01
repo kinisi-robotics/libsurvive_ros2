@@ -620,6 +620,9 @@ FreezeOutcome freeze_calibration_now(
         "session would solve the calibration from scratch again", marker_file);
     }
   }
+  if (marker_error) {
+    out.message += std::format(" (cannot check the marker: {})", marker_error.message());
+  }
   return out;
 }
 

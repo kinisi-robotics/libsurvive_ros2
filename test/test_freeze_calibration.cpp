@@ -27,6 +27,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -231,6 +232,30 @@ TEST_F(FreezeCalibration, AlreadyFrozenWritesAMissingMarker)
   const ino_t before = inode(marker);
   EXPECT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker).success);
   EXPECT_EQ(inode(marker), before);
+}
+
+TEST_F(FreezeCalibration, AMarkerThatCannotBeCheckedFailsWithoutThrowing)
+{
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root can search a mode 0000 directory";
+  }
+  start(config_);
+  stations(1, 1);
+  ASSERT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0).froze);
+
+  // Already frozen, and the marker's directory cannot be searched: checking
+  // for the marker fails (EACCES), which must not throw out of the service.
+  const fs::path locked = dir_ / "locked";
+  fs::create_directories(locked);
+  fs::permissions(locked, fs::perms::none);
+  libsurvive_ros2::FreezeOutcome again;
+  EXPECT_NO_THROW(
+    again = libsurvive_ros2::freeze_calibration_now(ctx_, 0, (locked / "frozen").string()));
+  fs::permissions(locked, fs::perms::owner_all);
+
+  EXPECT_FALSE(again.success) << again.message;
+  EXPECT_NE(again.message.find("could not be written"), std::string::npos) << again.message;
+  EXPECT_NE(again.message.find("cannot check the marker"), std::string::npos) << again.message;
 }
 
 }  // namespace
