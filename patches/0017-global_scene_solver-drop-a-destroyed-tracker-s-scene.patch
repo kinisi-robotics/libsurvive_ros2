@@ -1,4 +1,4 @@
-From 8a09a65982b1c92551247f4767b36fe7baad2b57 Mon Sep 17 00:00:00 2001
+From bffba13eb272638a462fa6adc1dd0434f0dae680 Mon Sep 17 00:00:00 2001
 From: Brennand Pierce <bren@bearrobotics.ai>
 Date: Tue, 1 Dec 2026 01:03:26 +0000
 Subject: [PATCH 17/18] global_scene_solver: drop a destroyed tracker's scenes
@@ -26,9 +26,16 @@ pointer-liveness prune and scene_object_alive() are removed; the ring
 clamp from 0016 stays.
 
 survive_close() destroys the devices after closing the drivers, so the
-hook still runs then: Close unhooks it when it is the newest disconnect
-hook, and otherwise (the simple API and callers chain after it) leaves
-the driver struct allocated, marked closed, so the hook can still chain.
+hook can still run then. Close unhooks it when it is the newest
+disconnect hook and frees the driver. Otherwise (the simple API and
+callers install theirs after the solver, so in practice always) a later
+hook still chains to it: with devices left, Close marks the driver
+closed and keeps it, and the hook frees it after passing on the call for
+the last device (survive_destroy_device removes the device from
+ctx->objs only after the hook, so that is the call where it is the only
+one left); with no device left, Close frees it at once. Nothing is left
+allocated after survive_close(), so a process that closes and reopens
+libsurvive does not leak.
 
 Also: run_optimization() handed the poser ctx->objs[0] even with no
 object left. It now returns early when ctx->objs is empty.
@@ -36,11 +43,11 @@ object left. It now returns early when ctx->objs is empty.
 Carried by libsurvive_ros2 on top of 0016. Drop when upstream drops a
 destroyed object's scenes at destroy time.
 ---
- src/driver_global_scene_solver.c | 85 +++++++++++++++++++++++---------
- 1 file changed, 61 insertions(+), 24 deletions(-)
+ src/driver_global_scene_solver.c | 91 +++++++++++++++++++++++---------
+ 1 file changed, 67 insertions(+), 24 deletions(-)
 
 diff --git a/src/driver_global_scene_solver.c b/src/driver_global_scene_solver.c
-index ff315ee..5278f75 100644
+index ff315ee..25ea26a 100644
 --- a/src/driver_global_scene_solver.c
 +++ b/src/driver_global_scene_solver.c
 @@ -34,6 +34,9 @@ typedef struct global_scene_solver {
@@ -48,7 +55,7 @@ index ff315ee..5278f75 100644
  	light_pulse_process_func prior_light_pulse;
  	ootx_received_process_func prior_ootx_fn;
 +	disconnect_process_func prior_disconnect_fn;
-+	// Set by DriverRegGlobalSceneSolverClose when it has to leave this struct allocated for disconnect_fn.
++	// Set by DriverRegGlobalSceneSolverClose when it leaves this struct for disconnect_fn to free (see there).
 +	bool closed;
  
  #define NUM_BINS 5
@@ -132,12 +139,12 @@ index ff315ee..5278f75 100644
  	global_scene_solver *gss = (global_scene_solver *)driver;
  	global_scene_solver_detach_config(ctx, driver);
  
-+	// survive_close destroys the devices after closing the drivers, so disconnect_fn still runs for each. When it is
-+	// the newest disconnect hook, unhook it. Otherwise a later hook (the simple API's, a caller's) chains to it, and
-+	// this struct must stay allocated for disconnect_fn to find and chain on: it is marked closed and left (a one-off
-+	// allocation at shutdown).
-+	bool keep_for_hook = ctx->disconnectproc != disconnect_fn;
-+	if (!keep_for_hook)
++	// survive_close destroys the devices after closing the drivers, so disconnect_fn may still run. When it is the
++	// newest disconnect hook, unhook it and free this struct below. Otherwise a later hook (the simple API's, a
++	// caller's) chains to it: if devices are left, this struct stays, marked closed, and disconnect_fn frees it when
++	// the last one is destroyed; with no device left nothing will call disconnect_fn again, so it is freed here.
++	bool chained_after = ctx->disconnectproc != disconnect_fn;
++	if (!chained_after)
 +		survive_install_disconnect_fn(ctx, gss->prior_disconnect_fn);
 +
  	SV_VERBOSE(10, "Global Scene Solver:");
@@ -151,13 +158,13 @@ index ff315ee..5278f75 100644
 +		gss->scenes[i].so = 0;
 +	}
 +	gss->scenes_cnt = 0;
-+	if (keep_for_hook) {
++	if (chained_after && ctx->objs_ct > 0) {
 +		gss->closed = true;
 +		return 0;
  	}
  	free(driver);
  	return 0;
-@@ -372,6 +389,24 @@ global_scene_solver *global_scene_solver_init(global_scene_solver *driver, Survi
+@@ -372,6 +389,30 @@ global_scene_solver *global_scene_solver_init(global_scene_solver *driver, Survi
  	return driver;
  }
  
@@ -175,14 +182,20 @@ index ff315ee..5278f75 100644
 +		drop_scenes_of(gss, so);
 +		OGUnlockMutex(gss->scenes_lock);
 +	}
++	// survive_destroy_device takes so out of ctx->objs only after this hook: so is the last device iff it is the only
++	// one in ctx->objs. Once closed, nothing calls this hook after the last device (survive_close is ending).
++	SurviveContext *ctx = so->ctx;
++	bool free_after = gss->closed && ctx->objs_ct == 1 && ctx->objs[0] == so;
 +	if (gss->prior_disconnect_fn)
 +		gss->prior_disconnect_fn(so);
++	if (free_after)
++		free(gss);
 +}
 +
  static void ootx_recv(struct SurviveContext *ctx, uint8_t bsd_idx) {
  	global_scene_solver *gss =
  		(global_scene_solver *)survive_get_driver_by_closefn(ctx, DriverRegGlobalSceneSolverClose);
-@@ -435,6 +470,8 @@ int DriverRegGlobalSceneSolver(SurviveContext *ctx) {
+@@ -435,6 +476,8 @@ int DriverRegGlobalSceneSolver(SurviveContext *ctx) {
  	}
  
  	survive_add_driver(ctx, driver, DriverRegGlobalSceneSolverPoll, DriverRegGlobalSceneSolverClose);
