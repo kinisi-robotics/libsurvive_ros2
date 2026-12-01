@@ -520,7 +520,8 @@ std::string num(double value)
 }
 }  // namespace
 
-FreezeOutcome freeze_calibration_now(SurviveContext * ctx, int expected_lighthouses)
+FreezeOutcome freeze_calibration_now(
+  SurviveContext * ctx, int expected_lighthouses, const std::string & marker_file)
 {
   FreezeOutcome out;
   // The context lock, not the simple API's poll_mutex: the posers, the global
@@ -558,6 +559,24 @@ FreezeOutcome freeze_calibration_now(SurviveContext * ctx, int expected_lighthou
       "calibration saved and frozen with {} base stations solved", out.solved);
   }
   survive_release_ctx_lock(ctx);
+
+  if (out.success && !marker_file.empty() &&
+    (out.froze || !std::filesystem::exists(marker_file)))
+  {
+    const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
+    if (write_file_atomically(marker_file, std::string("frozen ") + stamp + "\n")) {
+      if (!out.froze) {
+        out.message += "; wrote the missing calibration marker";
+      }
+    } else {
+      out.success = false;
+      out.message += std::format(
+        "; but the calibration marker {} could not be written, so a respawn in this "
+        "session would solve the calibration from scratch again", marker_file);
+    }
+  }
   return out;
 }
 
@@ -565,21 +584,10 @@ void Component::freeze_calibration(
   const std::shared_ptr<std_srvs::srv::Trigger::Request>/*request*/,
   std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
-  const FreezeOutcome outcome =
-    freeze_calibration_now(survive_simple_get_ctx(actx_), expected_lighthouses_);
+  const FreezeOutcome outcome = freeze_calibration_now(
+    survive_simple_get_ctx(actx_), expected_lighthouses_, calibration_marker_file_);
   response->success = outcome.success;
   response->message = outcome.message;
-  if (outcome.froze && !calibration_marker_file_.empty()) {
-    const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
-    if (!write_file_atomically(calibration_marker_file_, std::string("frozen ") + stamp + "\n")) {
-      RCLCPP_ERROR(
-        this->get_logger(), "could not write calibration marker %s: a respawn in this session "
-        "would re-solve the calibration", calibration_marker_file_.c_str());
-      response->message += " (marker file not writable)";
-    }
-  }
   if (outcome.success) {
     RCLCPP_INFO(this->get_logger(), "freeze_calibration: %s", response->message.c_str());
   } else {

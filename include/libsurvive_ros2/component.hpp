@@ -82,7 +82,14 @@ struct FreezeOutcome
 // context lock, under which its solvers update the calibration that
 // survive_calibration_freeze writes to the config file (atomically, see
 // patches/0021). Already frozen is a success that says so.
-FreezeOutcome freeze_calibration_now(SurviveContext * ctx, int expected_lighthouses);
+//
+// marker_file, when not empty, is the session's frozen-calibration marker: it
+// is written after a freeze, and when already frozen but the marker is missing.
+// A marker that cannot be written makes the call fail (success false) even
+// though the calibration is frozen, because a respawn in this session would
+// then solve the calibration from scratch again.
+FreezeOutcome freeze_calibration_now(
+  SurviveContext * ctx, int expected_lighthouses, const std::string & marker_file = "");
 
 class Component : public rclcpp::Node
 {

@@ -187,4 +187,50 @@ TEST_F(FreezeCalibration, AFileThatCannotBeWrittenFreezesNothing)
   EXPECT_FALSE(survive_calibration_frozen(ctx_)) << "frozen on a file that was never written";
 }
 
+TEST_F(FreezeCalibration, WritesTheMarkerWhenItFreezes)
+{
+  start(config_);
+  stations(1, 1);
+  const std::string marker = (dir_ / "frozen").string();
+  const auto out = libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker);
+  EXPECT_TRUE(out.success) << out.message;
+  EXPECT_TRUE(out.froze);
+  EXPECT_EQ(read(marker).rfind("frozen ", 0), 0u);
+}
+
+TEST_F(FreezeCalibration, AMarkerThatCannotBeWrittenFailsTheFreeze)
+{
+  // A regular file where the marker's directory should be.
+  std::ofstream(dir_ / "not-a-dir") << "x";
+  const std::string marker = (dir_ / "not-a-dir" / "frozen").string();
+  start(config_);
+  stations(1, 1);
+  const auto out = libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker);
+  // The calibration is frozen, but without the marker a respawn would solve
+  // it again from scratch: the caller must hear that it did not work.
+  EXPECT_TRUE(out.froze);
+  EXPECT_TRUE(survive_calibration_frozen(ctx_));
+  EXPECT_FALSE(out.success) << out.message;
+  EXPECT_NE(out.message.find("could not be written"), std::string::npos) << out.message;
+}
+
+TEST_F(FreezeCalibration, AlreadyFrozenWritesAMissingMarker)
+{
+  start(config_);
+  stations(1, 1);
+  ASSERT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0).froze);
+  const std::string marker = (dir_ / "frozen").string();
+  ASSERT_FALSE(fs::exists(marker));
+
+  const auto again = libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker);
+  EXPECT_TRUE(again.success) << again.message;
+  EXPECT_FALSE(again.froze);
+  EXPECT_TRUE(fs::exists(marker)) << "already frozen, marker still missing";
+
+  // A marker that is already there is left alone.
+  const ino_t before = inode(marker);
+  EXPECT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker).success);
+  EXPECT_EQ(inode(marker), before);
+}
+
 }  // namespace
