@@ -1,0 +1,141 @@
+From 4df24f48e90aaedc319a7341c14c22c68e77c0fd Mon Sep 17 00:00:00 2001
+From: Brennand Pierce <bren@bearrobotics.ai>
+Date: Tue, 1 Dec 2026 01:03:55 +0000
+Subject: [PATCH 18/18] test_cases: cover dropping a destroyed tracker's
+ global-solver scenes
+
+global_scene_solver_test compiles driver_global_scene_solver.c,
+registers the solver as libsurvive does and solves with a fake poser
+that records the scenes it is given, comparing their objects by pointer
+only (it never dereferences a scene object):
+
+- a destroyed tracker's scene is dropped at destroy time, before a
+  reopened tracker can be handed its address;
+- after a reopen, the solve sees only the live tracker's scenes;
+- with every scene's tracker gone and another connected, the solve runs
+  with no scenes;
+- with every tracker gone, no solve runs.
+
+Carried by libsurvive_ros2 with patch 0017, which it tests. Not built by
+libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
+kinisi_ros builds and runs it with Bazel. Drop with 0017.
+---
+ src/test_cases/CMakeLists.txt             |  3 +
+ src/test_cases/global_scene_solver_test.c | 91 +++++++++++++++++++++++
+ 2 files changed, 94 insertions(+)
+ create mode 100644 src/test_cases/global_scene_solver_test.c
+
+diff --git a/src/test_cases/CMakeLists.txt b/src/test_cases/CMakeLists.txt
+index 7fa8049..cbb5de0 100644
+--- a/src/test_cases/CMakeLists.txt
++++ b/src/test_cases/CMakeLists.txt
+@@ -16,6 +16,9 @@ IF(NOT WIN32 AND NOT USE_HIDAPI)
+     LIST(APPEND SURVIVE_TESTS driver_vive_transfer_test)
+     set(driver_vive_transfer_test_ADDITIONAL_SRCS mock_libusb.c)
+ endif()
++
++# Compiles driver_global_scene_solver.c into the test (its solve is static) and solves with a fake poser.
++LIST(APPEND SURVIVE_TESTS global_scene_solver_test)
+ SET(SURVIVE_TESTS_EXE)
+ foreach(test ${SURVIVE_TESTS})
+     list(APPEND SURVIVE_TESTS_EXE test-${test})
+diff --git a/src/test_cases/global_scene_solver_test.c b/src/test_cases/global_scene_solver_test.c
+new file mode 100644
+index 0000000..9590c29
+--- /dev/null
++++ b/src/test_cases/global_scene_solver_test.c
+@@ -0,0 +1,91 @@
++/* Tests for the global scene solver's stored scenes, driver_global_scene_solver.c, when a tracker is destroyed
++ * (unplug, USB reset, reopen).
++ *
++ * driver_global_scene_solver.c is compiled into this test (run_optimization is static). The solver is registered as
++ * libsurvive registers it, and solves go to a fake poser that only records what it was given, so no recording or real
++ * solve is needed.
++ *
++ * What it guards (libsurvive_ros2 patch 0017):
++ * - a destroyed tracker's scenes are dropped when it is destroyed, before any new object can take its address (a
++ *   reopen often gets the freed block back, so a scene can never be judged alive by its pointer);
++ * - a solve hands the poser only scenes of live trackers;
++ * - with every tracker gone, no solve runs (the poser would be handed a freed ctx->objs[0]).
++ */
++#include "../driver_global_scene_solver.c"
++#include "../survive_default_devices.h"
++#include "test_case.h"
++
++static int fake_poser_solves;
++static size_t fake_poser_scenes_cnt;
++static int fake_poser_foreign_scenes;
++static const SurviveObject *fake_poser_expected_so;
++
++/* Compares pointers only: it never dereferences a scene object, which may be freed. */
++static int fake_poser(SurviveObject *so, PoserData *pd) {
++	if (pd->pt != POSERDATA_GLOBAL_SCENES)
++		return 0;
++	PoserDataGlobalScenes *pgss = (PoserDataGlobalScenes *)pd;
++	fake_poser_solves++;
++	fake_poser_scenes_cnt = pgss->scenes_cnt;
++	for (size_t i = 0; i < pgss->scenes_cnt; i++) {
++		if (pgss->scenes[i].so != fake_poser_expected_so)
++			fake_poser_foreign_scenes++;
++	}
++	/* A failed solve: run_optimization then leaves the scenes alone. */
++	return -1;
++}
++
++static SurviveObject *add_tracker(SurviveContext *ctx, const char *codename) {
++	SurviveObject *so = survive_create_device(ctx, "TST", 0, codename, 0);
++	survive_add_object(ctx, so);
++	return so;
++}
++
++TEST(GlobalSceneSolver, DestroyedTrackersScenesAreDroppedAtOnce) {
++	SurviveContext *ctx = survive_init(0, 0);
++	ASSERT_EQ(ctx != 0, 1);
++	ctx->PoserFn = fake_poser;
++	ASSERT_EQ(DriverRegGlobalSceneSolver(ctx), SURVIVE_DRIVER_PASSIVE);
++	global_scene_solver *gss =
++		(global_scene_solver *)survive_get_driver_by_closefn(ctx, DriverRegGlobalSceneSolverClose);
++	ASSERT_EQ(gss != 0, 1);
++
++	SurviveObject *stays = add_tracker(ctx, "T20");
++	SurviveObject *goes = add_tracker(ctx, "T21");
++	gss->scenes[0].so = stays;
++	gss->scenes[1].so = goes;
++	gss->scenes[2].so = stays;
++	gss->scenes_cnt = 3;
++
++	/* The tracker goes away: its scene is dropped right then, before a reopen can be handed its address. */
++	survive_destroy_device(goes);
++	TEST_PRINTF("after destroy: stored %d\n", (int)gss->scenes_cnt);
++	ASSERT_EQ((int)gss->scenes_cnt, 2);
++	ASSERT_EQ(gss->scenes[0].so == stays, 1);
++	ASSERT_EQ(gss->scenes[1].so == stays, 1);
++
++	/* A reopen: a new object, which may well have the destroyed one's address. The solve sees only the live scenes. */
++	SurviveObject *reopened = add_tracker(ctx, "T21");
++	fake_poser_expected_so = stays;
++	run_optimization(gss);
++	TEST_PRINTF("solve 1: solves %d, scenes given %d, foreign %d\n", fake_poser_solves, (int)fake_poser_scenes_cnt,
++				fake_poser_foreign_scenes);
++	ASSERT_EQ(fake_poser_solves, 1);
++	ASSERT_EQ((int)fake_poser_scenes_cnt, 2);
++	ASSERT_EQ(fake_poser_foreign_scenes, 0);
++
++	/* Every stored scene's tracker gone, another tracker connected: the solve runs with no scenes. */
++	survive_destroy_device(stays);
++	ASSERT_EQ((int)gss->scenes_cnt, 0);
++	run_optimization(gss);
++	TEST_PRINTF("solve 2: solves %d, scenes given %d\n", fake_poser_solves, (int)fake_poser_scenes_cnt);
++	ASSERT_EQ(fake_poser_solves, 2);
++	ASSERT_EQ((int)fake_poser_scenes_cnt, 0);
++
++	/* Every tracker gone: there is no object to hand the poser, so no solve runs. */
++	survive_destroy_device(reopened);
++	ASSERT_EQ((int)ctx->objs_ct, 0);
++	ASSERT_EQ(run_optimization(gss), 0);
++	ASSERT_EQ(fake_poser_solves, 2);
++	return 0;
++}
+-- 
+2.53.0
+
