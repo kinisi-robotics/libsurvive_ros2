@@ -1,4 +1,4 @@
-From f05082a315be90741e3c5dc8ae4e32b7ce2dd52f Mon Sep 17 00:00:00 2001
+From ed10595e7cde98acf97c52de22eb1b51c606d0d5 Mon Sep 17 00:00:00 2001
 From: Brennand Pierce <bren@bearrobotics.ai>
 Date: Tue, 1 Dec 2026 00:52:56 +0000
 Subject: [PATCH 18/18] test_cases: cover pruning a destroyed tracker's scenes
@@ -17,8 +17,8 @@ libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
 kinisi_ros builds and runs it with Bazel. Drop with 0017.
 ---
  src/test_cases/CMakeLists.txt             |  3 +
- src/test_cases/global_scene_solver_test.c | 91 +++++++++++++++++++++++
- 2 files changed, 94 insertions(+)
+ src/test_cases/global_scene_solver_test.c | 92 +++++++++++++++++++++++
+ 2 files changed, 95 insertions(+)
  create mode 100644 src/test_cases/global_scene_solver_test.c
 
 diff --git a/src/test_cases/CMakeLists.txt b/src/test_cases/CMakeLists.txt
@@ -37,10 +37,10 @@ index 7fa8049..cbb5de0 100644
      list(APPEND SURVIVE_TESTS_EXE test-${test})
 diff --git a/src/test_cases/global_scene_solver_test.c b/src/test_cases/global_scene_solver_test.c
 new file mode 100644
-index 0000000..0d3ccfb
+index 0000000..ea6c377
 --- /dev/null
 +++ b/src/test_cases/global_scene_solver_test.c
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,92 @@
 +/* Tests for the global scene solver's stored scenes, driver_global_scene_solver.c, when a tracker is destroyed
 + * (unplug, USB reset, reopen) between storing a scene and the next solve.
 + *
@@ -119,10 +119,11 @@ index 0000000..0d3ccfb
 +	ASSERT_EQ(gss->scenes[0].so == stays, 1);
 +	ASSERT_EQ(gss->scenes[1].so == stays, 1);
 +
-+	/* Only scenes of destroyed objects: the store empties. */
++	/* Only scenes of destroyed objects: the store empties. Another tracker stays connected, as run_optimization passes
++	   ctx->objs[0] to the poser; it is added first so it cannot take the destroyed tracker's address (a reused address
++	   would look alive). */
++	add_tracker(ctx, "T22");
 +	survive_destroy_device(stays);
-+	SurviveObject *anchor = add_tracker(ctx, "T22"); /* run_optimization passes ctx->objs[0] to the poser */
-+	(void)anchor;
 +	fake_poser_dead_scenes = 0;
 +	run_optimization(gss);
 +	ASSERT_EQ(fake_poser_dead_scenes, 0);
