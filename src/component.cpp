@@ -25,12 +25,13 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <format>  // NOLINT(build/include_order): cpplint predates C++20 <format>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <cstdlib>
 #include <ctime>
@@ -47,23 +48,40 @@ constexpr double SI_GRAVITY = 9.80665;
 // driver here, so the IMU callback can push data to it.
 libsurvive_ros2::Component * _singleton = nullptr;
 
+static imu_process_func _prev_imu_fn = nullptr;
+
 static void imu_func(
   SurviveObject * so, int mask, const FLT * accelgyromag, uint32_t rawtime, int id)
 {
-  if (_singleton) {
+  // libsurvive's own processing first, through whatever hook was installed
+  // before ours (the global scene solver's while calibrating).
+  if (_prev_imu_fn) {
+    _prev_imu_fn(so, mask, accelgyromag, rawtime, id);
+  } else {
     survive_default_imu_process(so, mask, accelgyromag, rawtime, id);
+  }
+  if (_singleton) {
     FLT timecode = SurviveSensorActivations_runtime(
       &so->activations, so->activations.last_imu) / FLT(1e6);
-    sensor_msgs::msg::Imu imu_msg;
-    imu_msg.header.frame_id = std::string(so->serial_number) + "_imu";
-    imu_msg.header.stamp = _singleton->get_ros_time("inertial", timecode);
-    imu_msg.angular_velocity.x = accelgyromag[3];
-    imu_msg.angular_velocity.y = accelgyromag[4];
-    imu_msg.angular_velocity.z = accelgyromag[5];
-    imu_msg.linear_acceleration.x = accelgyromag[0] * SI_GRAVITY;
-    imu_msg.linear_acceleration.y = accelgyromag[1] * SI_GRAVITY;
-    imu_msg.linear_acceleration.z = accelgyromag[2] * SI_GRAVITY;
-    _singleton->publish_imu(imu_msg);
+    _singleton->publish_imu(
+      libsurvive_ros2::make_imu_message(
+        so->serial_number, accelgyromag, _singleton->get_ros_time("inertial", timecode)));
+    _singleton->record_imu(so->serial_number);
+  }
+}
+
+// libsurvive calls this right before it frees a device's SurviveObject (unplug,
+// USB reset, reopen, shutdown). The simple API's own hook, next in the chain
+// (patches/0020), forgets the object so nothing reads it after the free.
+static disconnect_process_func _prev_disconnect_fn = nullptr;
+
+static void disconnect_func(SurviveObject * so)
+{
+  if (_singleton && so) {
+    _singleton->record_disconnect(so->serial_number);
+  }
+  if (_prev_disconnect_fn) {
+    _prev_disconnect_fn(so);
   }
 }
 
@@ -134,6 +152,54 @@ static void ros_from_pose(
 namespace libsurvive_ros2
 {
 
+sensor_msgs::msg::Imu make_imu_message(
+  const std::string & serial, const FLT * accelgyromag, const rclcpp::Time & stamp)
+{
+  sensor_msgs::msg::Imu imu_msg;
+  imu_msg.header.frame_id = serial + "_imu";
+  imu_msg.header.stamp = stamp;
+  // No orientation estimate (REP 145); the covariances stay 0: unknown.
+  imu_msg.orientation_covariance[0] = -1.0;
+  imu_msg.angular_velocity.x = accelgyromag[3];
+  imu_msg.angular_velocity.y = accelgyromag[4];
+  imu_msg.angular_velocity.z = accelgyromag[5];
+  imu_msg.linear_acceleration.x = accelgyromag[0] * SI_GRAVITY;
+  imu_msg.linear_acceleration.y = accelgyromag[1] * SI_GRAVITY;
+  imu_msg.linear_acceleration.z = accelgyromag[2] * SI_GRAVITY;
+  return imu_msg;
+}
+
+void install_imu_hook(SurviveContext * ctx)
+{
+  _prev_imu_fn = survive_install_imu_fn(ctx, imu_func);
+}
+
+bool lighthouse_pose_solved(const SurviveSimpleObject * lighthouse)
+{
+  const BaseStationData * bsd = survive_simple_get_bsd(lighthouse);
+  return bsd != nullptr && bsd->PositionSet;
+}
+
+bool drain_simple_events(
+  SurviveSimpleContext * actx, const std::function<void(const SurviveSimpleEvent &)> & handle,
+  std::size_t max_events)
+{
+  SurviveSimpleEvent event = {};
+  for (std::size_t handled = 0; handled < max_events; ++handled) {
+    // The event ring first; once it is empty, a pose event per object whose
+    // update flag is set (the flag is cleared as its event is made).
+    const auto type = survive_simple_next_event(actx, &event);
+    if (type == SurviveSimpleEventType_Shutdown) {
+      return false;
+    }
+    if (type == SurviveSimpleEventType_None) {
+      break;
+    }
+    handle(event);
+  }
+  return true;
+}
+
 Component::Component(const rclcpp::NodeOptions & options)
 : Node("libsurvive_ros2", options),
   actx_(nullptr),
@@ -148,6 +214,7 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("tracking_frame", tracking_frame_);
   this->declare_parameter("lighthouse_rate", 4.0);
   this->get_parameter("lighthouse_rate", lighthouse_rate_);
+  lighthouse_gate_ = PeriodicGate(lighthouse_rate_);
 
   // Setup topic for IMU.
   std::string imu_topic;
@@ -177,6 +244,7 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("capture_light_residual", capture_light_residual_);
   this->declare_parameter("diagnostics_rate", 10.0);
   this->get_parameter("diagnostics_rate", diagnostics_rate_);
+  diagnostics_gate_ = PeriodicGate(diagnostics_rate_ > 0.0 ? 1.0 / diagnostics_rate_ : 0.0);
   this->declare_parameter("diagnostics_topic", "diagnostics");
   this->get_parameter("diagnostics_topic", diagnostics_topic);
   diagnostics_publisher_ =
@@ -205,8 +273,12 @@ Component::Component(const rclcpp::NodeOptions & options)
   this->get_parameter("wedge_restart_after_s", wedge_restart_after_s_);
   this->declare_parameter("wedge_restart_min_relocks", wedge_restart_min_relocks_);
   this->get_parameter("wedge_restart_min_relocks", wedge_restart_min_relocks_);
+  this->declare_parameter("device_lost_restart_after_s", device_lost_restart_after_s_);
+  this->get_parameter("device_lost_restart_after_s", device_lost_restart_after_s_);
   this->declare_parameter("calibration_marker_file", calibration_marker_file_);
   this->get_parameter("calibration_marker_file", calibration_marker_file_);
+  this->declare_parameter("expected_lighthouses", expected_lighthouses_);
+  this->get_parameter("expected_lighthouses", expected_lighthouses_);
 
   // Setup driver parameters.
   std::string driver_args;
@@ -231,7 +303,15 @@ Component::Component(const rclcpp::NodeOptions & options)
     driver_args = stamp_record_path(driver_args, stamp);
   }
   if (!calibration_marker_file_.empty()) {
-    const bool marker = std::filesystem::exists(calibration_marker_file_);
+    // The error_code overload: an unreadable directory counts as no marker
+    // instead of throwing out of the constructor.
+    std::error_code marker_error;
+    const bool marker = std::filesystem::exists(calibration_marker_file_, marker_error);
+    if (marker_error) {
+      RCLCPP_WARN(
+        this->get_logger(), "cannot check calibration marker %s (%s): treating it as absent",
+        calibration_marker_file_.c_str(), marker_error.message().c_str());
+    }
     RCLCPP_INFO(
       this->get_logger(), "calibration marker %s %s: %s", calibration_marker_file_.c_str(),
       marker ? "present" : "absent",
@@ -262,8 +342,12 @@ Component::Component(const rclcpp::NodeOptions & options)
   // Try and initialize survive with the arguments supplied.
   actx_ = survive_simple_init(args.size(), const_cast<char **>(args.data()));
   if (actx_ == nullptr) {
-    RCLCPP_FATAL(this->get_logger(), "Could not initialize the libsurvive context");
-    return;
+    // Without a context there is nothing to run: fail the construction, so the
+    // process exits (node.cpp) and a launch file with respawn=True retries,
+    // instead of idling with no worker thread.
+    _singleton = nullptr;
+    throw std::runtime_error(
+            "could not initialize the libsurvive context with driver_args '" + driver_args + "'");
   }
 
   // Lock the session's calibration in place once a monitor judges it converged.
@@ -273,7 +357,7 @@ Component::Component(const rclcpp::NodeOptions & options)
 
   // Setup callback for reading IMU data.
   SurviveContext * ctx = survive_simple_get_ctx(actx_);
-  survive_install_imu_fn(ctx, imu_func);
+  install_imu_hook(ctx);
 
   // Capture the smoothed optical residual via the datalog hook; it is exposed on
   // no other interface. Installing the hook makes every SV_DATA_LOG site fire the
@@ -283,6 +367,7 @@ Component::Component(const rclcpp::NodeOptions & options)
   }
   _prev_sweep_fn = survive_install_sweep_fn(ctx, sweep_func);
   _prev_sweep_angle_fn = survive_install_sweep_angle_fn(ctx, sweep_angle_func);
+  _prev_disconnect_fn = survive_install_disconnect_fn(ctx, disconnect_func);
 
   // Initialize the survive thread.
   survive_simple_start_thread(actx_);
@@ -295,7 +380,10 @@ Component::Component(const rclcpp::NodeOptions & options)
 Component::~Component()
 {
   RCLCPP_INFO(this->get_logger(), "Cleaning up.");
-  worker_thread_.join();
+  stopping_ = true;
+  if (worker_thread_.joinable()) {
+    worker_thread_.join();
+  }
 
   RCLCPP_INFO(this->get_logger(), "Shutting down libsurvive driver");
   if (actx_) {
@@ -352,6 +440,99 @@ void Component::record_light_integrated(const std::string & serial)
   health_for(serial).on_light_integrated(mono_now());
 }
 
+void Component::record_imu(const std::string & serial)
+{
+  std::lock_guard<std::mutex> lock(health_mutex_);
+  health_for(serial).on_imu(mono_now());
+}
+
+void Component::record_disconnect(const std::string & serial)
+{
+  RCLCPP_WARN(
+    this->get_logger(), "%s: libsurvive closed the device (unplugged, USB reset or reopen); "
+    "a replugged device comes back as a new device with the same serial",
+    serial.empty() ? "(no serial yet)" : serial.c_str());
+}
+
+std::map<std::string, Component::TrackerState> Component::tracker_states()
+{
+  std::map<std::string, TrackerState> states;
+  // libsurvive frees a destroyed device's SurviveObject on its poll thread; the
+  // simple API forgets it under this lock first (patches/0020), so while we hold
+  // it an object we get back cannot be freed under us.
+  survive_simple_lock(actx_);
+  for (const SurviveSimpleObject * it = survive_simple_get_first_object(actx_); it != nullptr;
+    it = survive_simple_get_next_object(actx_, it))
+  {
+    const auto type = survive_simple_object_get_type(it);
+    if (type != SurviveSimpleObject_OBJECT && type != SurviveSimpleObject_HMD) {
+      continue;  // lighthouses, external and not yet configured objects
+    }
+    const char * serial_c = survive_simple_serial_number(it);
+    if (serial_c == nullptr || serial_c[0] == '\0') {
+      continue;
+    }
+    TrackerState state;
+    if (const SurviveObject * so = survive_simple_get_survive_object(it)) {
+      state.connected = true;
+      state.pose_confidence = so->poseConfidence;
+      state.charging = so->charging;
+      state.charge = static_cast<int>(so->charge);
+      state.relocks = static_cast<int>(so->stats.light_relocks);
+    }
+    auto found = states.find(serial_c);
+    if (found == states.end()) {
+      states.emplace(serial_c, state);
+    } else if (state.connected) {
+      found->second = state;  // a replugged device: the live one wins
+    }
+  }
+  survive_simple_unlock(actx_);
+  return states;
+}
+
+void Component::exit_for_respawn(int exit_code, const std::string & why)
+{
+  RCLCPP_FATAL(
+    this->get_logger(), "%s; exiting with status %d so the launch file (respawn=True) starts "
+    "a fresh process", why.c_str(), exit_code);
+  // Flush every stdio stream (ROS console output, libsurvive's --record file)
+  // and leave immediately: tearing rclcpp/libsurvive down from the worker
+  // thread is not worth the risk, the point is a clean re-enumeration.
+  std::fflush(nullptr);
+  std::_Exit(exit_code);
+}
+
+void Component::check_watchdogs()
+{
+  const RestartPolicy policy{
+    wedge_restart_after_s_, wedge_restart_min_relocks_, device_lost_restart_after_s_};
+  if (policy.wedge_after_s <= 0.0 && policy.device_lost_after_s <= 0.0) {
+    return;
+  }
+  const auto states = tracker_states();
+  std::vector<TrackerWatch> trackers;
+  {
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    const double now = mono_now();
+    // Every tracker heard from in this process, listed or not: one whose device
+    // libsurvive closed is still watched for its IMU coming back.
+    for (auto & [serial, h] : health_) {
+      TrackerWatch t;
+      t.serial = serial;
+      const auto state = states.find(serial);
+      t.connected = state != states.end() && state->second.connected;
+      t.relocks = t.connected ? state->second.relocks : 0;
+      t.health = h.snapshot(now);
+      trackers.push_back(t);
+    }
+  }
+  const RestartDecision decision = restart_due(trackers, mono_now() - start_mono_s_, policy);
+  if (decision.exit_code != 0) {
+    exit_for_respawn(decision.exit_code, decision.serial + ": " + decision.reason);
+  }
+}
+
 void Component::publish_imu(const sensor_msgs::msg::Imu & msg)
 {
   if (imu_publisher_) {
@@ -379,60 +560,85 @@ std::string num(double value)
 }
 }  // namespace
 
-void Component::freeze_calibration(
-  const std::shared_ptr<std_srvs::srv::Trigger::Request> /*request*/,
-  std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+FreezeOutcome freeze_calibration_now(
+  SurviveContext * ctx, int expected_lighthouses, const std::string & marker_file)
 {
-  SurviveContext * ctx = survive_simple_get_ctx(actx_);
-  survive_simple_lock(actx_);
-  const bool froze = survive_calibration_freeze(ctx);
-  survive_simple_unlock(actx_);
-  response->success = true;
-  if (!froze) {
-    response->message = "calibration was already frozen";
-    return;
-  }
-  response->message = "calibration saved and frozen";
-  if (!calibration_marker_file_.empty()) {
-    std::ofstream marker(calibration_marker_file_);
-    if (marker) {
-      const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-      char stamp[32];
-      std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
-      marker << "frozen " << stamp << "\n";
-    } else {
-      RCLCPP_WARN(
-        this->get_logger(), "could not write calibration marker %s: a respawn in this session "
-        "would re-solve the calibration", calibration_marker_file_.c_str());
-      response->message += " (marker file not writable)";
+  FreezeOutcome out;
+  // The context lock, not the simple API's poll_mutex: the posers, the global
+  // scene solver and the lighthouse filter update ctx->bsd and the lighthouse
+  // config under it, and the hooks take poll_mutex inside it, so holding both
+  // here in the other order could deadlock.
+  survive_get_ctx_lock(ctx);
+  std::string unsolved;
+  for (int i = 0; i < ctx->activeLighthouses; ++i) {
+    const BaseStationData & bsd = ctx->bsd[i];
+    if (bsd.PositionSet && bsd.OOTXSet) {
+      ++out.solved;
+    } else if (bsd.OOTXSet) {
+      unsolved += std::format(
+        "{}LHB-{:X} (channel {})", unsolved.empty() ? "" : ", ", bsd.BaseStationID,
+        static_cast<int>(bsd.mode));
     }
   }
-  RCLCPP_INFO(this->get_logger(), "%s", response->message.c_str());
+  if (survive_calibration_frozen(ctx)) {
+    out.success = true;
+    out.message = std::format(
+      "already frozen ({} base stations solved): nothing changed", out.solved);
+  } else if (out.solved == 0) {
+    out.message = "not frozen: no base station is solved yet";
+  } else if (expected_lighthouses > 0 && out.solved < expected_lighthouses) {
+    out.message = std::format(
+      "not frozen: only {} of the {} expected base stations are solved{}{}", out.solved,
+      expected_lighthouses, unsolved.empty() ? "" : "; seen but not solved: ", unsolved);
+  } else if (!survive_calibration_freeze(ctx)) {
+    out.message = "not frozen: the calibration file could not be written";
+  } else {
+    out.success = true;
+    out.froze = true;
+    out.message = std::format(
+      "calibration saved and frozen with {} base stations solved", out.solved);
+  }
+  survive_release_ctx_lock(ctx);
+
+  // The error_code overload: an exists() that throws (EACCES) would escape the
+  // service callback and kill the node. If it cannot tell, write the marker.
+  std::error_code marker_error;
+  if (out.success && !marker_file.empty() &&
+    (out.froze || !std::filesystem::exists(marker_file, marker_error)))
+  {
+    const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
+    if (write_file_atomically(marker_file, std::string("frozen ") + stamp + "\n")) {
+      if (!out.froze) {
+        out.message += "; wrote the missing calibration marker";
+      }
+    } else {
+      out.success = false;
+      out.message += std::format(
+        "; but the calibration marker {} could not be written, so a respawn in this "
+        "session would solve the calibration from scratch again", marker_file);
+    }
+  }
+  if (marker_error && !out.success) {
+    out.message += std::format(" (cannot check the marker: {})", marker_error.message());
+  }
+  return out;
 }
 
-void Component::maybe_exit_for_wedge(const std::string & serial, double hit_age_s, int relocks)
+void Component::freeze_calibration(
+  const std::shared_ptr<std_srvs::srv::Trigger::Request>/*request*/,
+  std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
-  const double since_start_s = mono_now() - start_mono_s_;
-  if (wedge_exit_requested_ ||
-    !wedge_restart_due(
-      hit_age_s, since_start_s, relocks, wedge_restart_after_s_, wedge_restart_min_relocks_))
-  {
-    return;
+  const FreezeOutcome outcome = freeze_calibration_now(
+    survive_simple_get_ctx(actx_), expected_lighthouses_, calibration_marker_file_);
+  response->success = outcome.success;
+  response->message = outcome.message;
+  if (outcome.success) {
+    RCLCPP_INFO(this->get_logger(), "freeze_calibration: %s", response->message.c_str());
+  } else {
+    RCLCPP_WARN(this->get_logger(), "freeze_calibration: %s", response->message.c_str());
   }
-  const double dark_s = std::isfinite(hit_age_s) ? hit_age_s : since_start_s;
-  wedge_exit_requested_ = true;
-  RCLCPP_FATAL(
-    this->get_logger(),
-    "%s: IMU streaming but no lightcap for %.1f s%s despite %d lightcap relocks — the "
-    "tracker's light path is wedged (USB/firmware); exiting so the launch file "
-    "respawns a fresh device open. Cover the tracker for a real occlusion test and "
-    "this is expected; otherwise capture --record for offline replay.",
-    serial.c_str(), dark_s, std::isfinite(hit_age_s) ? "" : " (none since start)", relocks);
-  // Flush every stdio stream (ROS console output, libsurvive's --record file)
-  // and leave immediately: tearing rclcpp/libsurvive down from the worker
-  // thread is not worth the risk, the point is a clean re-enumeration.
-  std::fflush(nullptr);
-  std::_Exit(kWedgeExitCode);
 }
 
 void Component::publish_diagnostics()
@@ -479,81 +685,84 @@ void Component::publish_diagnostics()
   for (const SurviveSimpleObject * it = survive_simple_get_first_object(actx_); it != nullptr;
     it = survive_simple_get_next_object(actx_, it))
   {
+    if (survive_simple_object_get_type(it) != SurviveSimpleObject_LIGHTHOUSE) {
+      continue;
+    }
     const char * serial_c = survive_simple_serial_number(it);
     const std::string serial = serial_c ? serial_c : "";
 
     diagnostic_msgs::msg::DiagnosticStatus status;
     status.hardware_id = serial;
-
-    if (survive_simple_object_get_type(it) == SurviveSimpleObject_LIGHTHOUSE) {
-      status.name = "libsurvive/lighthouse/" + serial;
-      // bsd->* (and so->* below) are read directly from libsurvive's internal
-      // state while its worker thread may be writing them — non-atomic reads that
-      // can tear on the FLT arrays. Accepted for diagnostics: the values are only
-      // ever advisory here, never used for control, and a torn sample self-corrects
-      // on the next publish.
-      BaseStationData * bsd = survive_simple_get_bsd(it);
-      if (bsd == nullptr) {
-        status.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
-        status.message = "no base station data";
-      } else {
-        const int idx = static_cast<int>(bsd - ctx->bsd);
-        const bool calibrated = bsd->PositionSet && bsd->OOTXSet;
-        const bool in_window =
-          idx >= 0 && static_cast<std::size_t>(idx) < TrackingHealth::kMaxLighthouses;
-        const int hits = in_window ? lh_hits[idx] : 0;
-        const int solved = in_window ? lh_solved[idx] : 0;
-        status.level = calibrated ?
-          diagnostic_msgs::msg::DiagnosticStatus::OK :
-          diagnostic_msgs::msg::DiagnosticStatus::WARN;
-        status.message = calibrated ? "calibrated" : "calibrating";
-        if (bsd->ootx_conflict_count > 0) {
-          // A foreign base station shares this channel (see patches/): the stored
-          // calibration was protected, but every sweep on the channel is now
-          // ambiguous, so tracking through this lighthouse is unreliable.
-          status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
-          status.message = std::format(
-            "channel {} conflict: foreign base station LHB-{:08X} seen {} times; "
-            "stored calibration kept (record mode)",
-            static_cast<int>(bsd->mode), bsd->ootx_conflict_id, bsd->ootx_conflict_count);
-        }
-        add_kv(status, "position_set", bsd->PositionSet ? "true" : "false");
-        add_kv(status, "ootx_set", bsd->OOTXSet ? "true" : "false");
-        add_kv(status, "ootx_checked", bsd->OOTXChecked ? "true" : "false");
-        add_kv(status, "disabled", bsd->disable ? "true" : "false");
-        add_kv(status, "base_station_id", std::to_string(bsd->BaseStationID));
-        add_kv(status, "mode", std::to_string(static_cast<int>(bsd->mode)));
-        add_kv(status, "confidence", num(bsd->confidence));
-        // variance is a SurviveAxisAnglePose: Pos[3] followed by AxisAngleRot[3],
-        // i.e. 6 contiguous FLTs (3 position + 3 axis-angle rotation variances),
-        // matching the 6-DOF layout in config.json. Not a quaternion pose.
-        const FLT * var = &bsd->variance.Pos[0];
-        add_kv(
-          status, "variance",
-          num(var[0]) + " " + num(var[1]) + " " + num(var[2]) + " " +
-          num(var[3]) + " " + num(var[4]) + " " + num(var[5]));
-        add_kv(status, "hits_500ms", std::to_string(hits));
-        add_kv(status, "solved_sweeps_500ms", std::to_string(solved));
-        add_kv(status, "visible", solved > 0 ? "true" : "false");
-        add_kv(
-          status, "ootx_conflict_id",
-          bsd->ootx_conflict_count > 0 ? std::format("LHB-{:08X}", bsd->ootx_conflict_id) : "");
-        add_kv(status, "ootx_conflict_count", std::to_string(bsd->ootx_conflict_count));
-      }
+    status.name = "libsurvive/lighthouse/" + serial;
+    // bsd->* are read directly from libsurvive's internal
+    // state while its worker thread may be writing them — non-atomic reads that
+    // can tear on the FLT arrays. Accepted for diagnostics: the values are only
+    // ever advisory here, never used for control, and a torn sample self-corrects
+    // on the next publish.
+    BaseStationData * bsd = survive_simple_get_bsd(it);
+    if (bsd == nullptr) {
+      status.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+      status.message = "no base station data";
     } else {
-      SurviveObject * so = survive_simple_get_survive_object(it);
-      if (so == nullptr) {
-        continue;  // external / unknown object — nothing to report
+      const int idx = static_cast<int>(bsd - ctx->bsd);
+      const bool calibrated = bsd->PositionSet && bsd->OOTXSet;
+      const bool in_window =
+        idx >= 0 && static_cast<std::size_t>(idx) < TrackingHealth::kMaxLighthouses;
+      const int hits = in_window ? lh_hits[idx] : 0;
+      const int solved = in_window ? lh_solved[idx] : 0;
+      status.level = calibrated ?
+        diagnostic_msgs::msg::DiagnosticStatus::OK :
+        diagnostic_msgs::msg::DiagnosticStatus::WARN;
+      status.message = calibrated ? "calibrated" : "calibrating";
+      if (bsd->ootx_conflict_count > 0) {
+        // A foreign base station shares this channel (see patches/): the stored
+        // calibration was protected, but every sweep on the channel is now
+        // ambiguous, so tracking through this lighthouse is unreliable.
+        status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+        status.message = std::format(
+          "channel {} conflict: foreign base station LHB-{:08X} seen {} times; "
+          "stored calibration kept (record mode)",
+          static_cast<int>(bsd->mode), bsd->ootx_conflict_id, bsd->ootx_conflict_count);
       }
-      status.name = "libsurvive/tracker/" + serial;
+      add_kv(status, "position_set", bsd->PositionSet ? "true" : "false");
+      add_kv(status, "ootx_set", bsd->OOTXSet ? "true" : "false");
+      add_kv(status, "ootx_checked", bsd->OOTXChecked ? "true" : "false");
+      add_kv(status, "disabled", bsd->disable ? "true" : "false");
+      add_kv(status, "base_station_id", std::to_string(bsd->BaseStationID));
+      add_kv(status, "mode", std::to_string(static_cast<int>(bsd->mode)));
+      add_kv(status, "confidence", num(bsd->confidence));
+      // variance is a SurviveAxisAnglePose: Pos[3] followed by AxisAngleRot[3],
+      // i.e. 6 contiguous FLTs (3 position + 3 axis-angle rotation variances),
+      // matching the 6-DOF layout in config.json. Not a quaternion pose.
+      const FLT * var = &bsd->variance.Pos[0];
+      add_kv(
+        status, "variance",
+        num(var[0]) + " " + num(var[1]) + " " + num(var[2]) + " " +
+        num(var[3]) + " " + num(var[4]) + " " + num(var[5]));
+      add_kv(status, "hits_500ms", std::to_string(hits));
+      add_kv(status, "solved_sweeps_500ms", std::to_string(solved));
+      add_kv(status, "visible", solved > 0 ? "true" : "false");
+      add_kv(
+        status, "ootx_conflict_id",
+        bsd->ootx_conflict_count > 0 ? std::format("LHB-{:08X}", bsd->ootx_conflict_id) : "");
+      add_kv(status, "ootx_conflict_count", std::to_string(bsd->ootx_conflict_count));
+    }
+    array.status.push_back(status);
+  }
 
-      // Age since this tracker's pose was last broadcast, in ROS time (set in
-      // the work loop on each PoseUpdateEvent). Infinity until the first pose.
-      double pose_age_s = std::numeric_limits<double>::infinity();
-      const auto seen = last_pose_time_.find(serial);
-      if (seen != last_pose_time_.end()) {
-        pose_age_s = (this->now() - seen->second).seconds();
+  // Tracker rows. A tracker whose device libsurvive closed (unplugged, USB reset)
+  // keeps a row at ERROR, with connected=false, until it is replugged; those rows
+  // come first, so a consumer that keeps the last tracker row keeps a live one.
+  const auto states = tracker_states();
+  const bool frozen = survive_calibration_frozen(ctx);
+  for (const bool connected : {false, true}) {
+    for (const auto & [serial, state] : states) {
+      if (state.connected != connected) {
+        continue;
       }
+      diagnostic_msgs::msg::DiagnosticStatus status;
+      status.hardware_id = serial;
+      status.name = "libsurvive/tracker/" + serial;
 
       // record_light_residual() keys by so->serial_number (datalog thread), and
       // survive_simple_serial_number() returns that same field for trackers, so
@@ -572,7 +781,14 @@ void Component::publish_diagnostics()
       if (hs != health.end()) {
         snap = hs->second;
       }
-      if (snap.pose_source == "light") {
+      // Since this tracker's pose was last broadcast, on the steady clock.
+      // Infinity until the first pose.
+      const double pose_age_s = snap.pose_age_s;
+      if (!state.connected) {
+        snap.pose_source = "none";
+        status.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+        status.message = "disconnected: libsurvive closed the device (unplugged or USB reset)";
+      } else if (snap.pose_source == "light") {
         status.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
         status.message = "tracking";
       } else if (snap.pose_source == "imu_only") {
@@ -585,21 +801,20 @@ void Component::publish_diagnostics()
       }
 
       // Existing keys first, unchanged: downstream monitors parse them by name.
-      add_kv(status, "pose_confidence", num(so->poseConfidence));
+      add_kv(status, "pose_confidence", num(state.pose_confidence));
       add_kv(status, "light_residual", num(residual));
       add_kv(status, "pose_age_s", num(pose_age_s));
-      add_kv(status, "charging", so->charging ? "true" : "false");
-      add_kv(status, "charge_percent", std::to_string(static_cast<int>(so->charge)));
+      add_kv(status, "charging", state.charging ? "true" : "false");
+      add_kv(status, "charge_percent", std::to_string(state.charge));
 
       add_kv(status, "light_age_s", num(snap.light_age_s));
       add_kv(status, "light_integrated_age_s", num(snap.light_integrated_age_s));
       add_kv(status, "lighthouses_visible", std::to_string(snap.lighthouses_visible));
       add_kv(status, "pose_source", snap.pose_source);
-      add_kv(status, "light_relocks", std::to_string(so->stats.light_relocks));
+      add_kv(status, "light_relocks", std::to_string(state.relocks));
       add_kv(status, "wedge_restart_after_s", num(wedge_restart_after_s_));
-      add_kv(status, "calibration_frozen", survive_calibration_frozen(ctx) ? "true" : "false");
+      add_kv(status, "calibration_frozen", frozen ? "true" : "false");
       add_kv(status, "hit_age_s", num(snap.hit_age_s));
-      maybe_exit_for_wedge(serial, snap.hit_age_s, static_cast<int>(so->stats.light_relocks));
       std::string hits_s;
       std::string solved_s;
       for (const auto & [idx, lh_serial] : lh_serials) {
@@ -612,64 +827,84 @@ void Component::publish_diagnostics()
       }
       add_kv(status, "lh_hits_500ms", hits_s);
       add_kv(status, "lh_solved_500ms", solved_s);
+      add_kv(status, "connected", state.connected ? "true" : "false");
+      add_kv(status, "imu_age_s", num(snap.imu_age_s));
+      add_kv(status, "device_lost_restart_after_s", num(device_lost_restart_after_s_));
+      add_kv(status, "poses_published", std::to_string(snap.poses_published));
+      add_kv(status, "pose_rate_hz", num(snap.pose_rate_hz));
       tracking_status_publisher_->publish(status);
+      array.status.push_back(status);
     }
-
-    array.status.push_back(status);
   }
 
   diagnostics_publisher_->publish(array);
 }
 
-void Component::work()
+void Component::publish_lighthouse_tf(const SurviveSimpleObject * lighthouse)
 {
-  RCLCPP_INFO(this->get_logger(), "Start listening for events..");
+  if (!lighthouse_pose_solved(lighthouse)) {
+    return;  // not solved yet: its pose is all zeros
+  }
+  SurvivePose pose = {};
+  auto timecode = survive_simple_object_get_latest_pose(lighthouse, &pose);
+  if (timecode > 0) {
+    geometry_msgs::msg::TransformStamped pose_msg;
+    pose_msg.header.stamp = this->get_ros_time("lighthouse", timecode);
+    pose_msg.header.frame_id = tracking_frame_;
+    pose_msg.child_frame_id = survive_simple_serial_number(lighthouse);
+    ros_from_pose(&pose_msg.transform, pose);
+    tf_static_broadcaster_->sendTransform(pose_msg);
+  }
+}
 
-  // Poll for events.
-  struct SurviveSimpleEvent event = {};
-  while (survive_simple_wait_for_event(
-      actx_,
-      &event) != SurviveSimpleEventType_Shutdown && rclcpp::ok())
-  {
-    // Business logic depends on the event type
-    switch (event.event_type) {
-      // TYPE: Pose update (limit to non-lighthouses only)
-      case SurviveSimpleEventType_PoseUpdateEvent: {
-          const struct SurviveSimplePoseUpdatedEvent * pose_event =
-            survive_simple_get_pose_updated_event(&event);
-          if (survive_simple_object_get_type(pose_event->object) !=
-            SurviveSimpleObject_LIGHTHOUSE)
-          {
-            SurvivePose pose = {};
-            auto timecode = survive_simple_object_get_latest_pose(pose_event->object, &pose);
-            if (timecode > 0) {
-              geometry_msgs::msg::TransformStamped pose_msg;
-              pose_msg.header.stamp = this->get_ros_time("tracker", timecode);
-              pose_msg.header.frame_id = tracking_frame_;
-              pose_msg.child_frame_id = survive_simple_serial_number(pose_event->object);
-              ros_from_pose(&pose_msg.transform, pose);
-              tf_broadcaster_->sendTransform(pose_msg);
-              // Stamp pose freshness in ROS time at receive — robust to
-              // libsurvive's internal clock bases. Read by publish_diagnostics
-              // (same worker thread, so no lock needed).
-              last_pose_time_[pose_msg.child_frame_id] = this->now();
-              {
-                std::lock_guard<std::mutex> lock(health_mutex_);
-                health_for(pose_msg.child_frame_id).on_pose(mono_now());
-              }
-            }
-          }
+void Component::handle_event(const SurviveSimpleEvent & event)
+{
+  switch (event.event_type) {
+    // TYPE: Pose update. A lighthouse's pose changed: re-send its static
+    // transform now rather than at the next lighthouse_rate tick.
+    case SurviveSimpleEventType_PoseUpdateEvent: {
+        const struct SurviveSimplePoseUpdatedEvent * pose_event =
+          survive_simple_get_pose_updated_event(&event);
+        if (survive_simple_object_get_type(pose_event->object) ==
+          SurviveSimpleObject_LIGHTHOUSE)
+        {
+          publish_lighthouse_tf(pose_event->object);
           break;
         }
+        SurvivePose pose = {};
+        const FLT timecode = survive_simple_object_get_latest_pose(pose_event->object, &pose);
+        // Publish the latest pose, once: a pose already sent is not sent again.
+        FLT & last_timecode = last_pose_timecode_[pose_event->object];
+        if (timecode > 0 && timecode != last_timecode) {
+          last_timecode = timecode;
+          geometry_msgs::msg::TransformStamped pose_msg;
+          pose_msg.header.stamp = this->get_ros_time("tracker", timecode);
+          pose_msg.header.frame_id = tracking_frame_;
+          pose_msg.child_frame_id = survive_simple_serial_number(pose_event->object);
+          ros_from_pose(&pose_msg.transform, pose);
+          tf_broadcaster_->sendTransform(pose_msg);
+          // Pose freshness on the steady clock, at publish time.
+          {
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            health_for(pose_msg.child_frame_id).on_pose(mono_now());
+          }
+        }
+        break;
+      }
 
-      // TYPE: Button update
-      case SurviveSimpleEventType_ButtonEvent: {
-          const struct SurviveSimpleButtonEvent * button_event = survive_simple_get_button_event(
-            &event);
-          auto obj = button_event->object;
-          sensor_msgs::msg::Joy joy_msg;
-          joy_msg.header.frame_id = survive_simple_serial_number(button_event->object);
-          joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
+    // TYPE: Button update
+    case SurviveSimpleEventType_ButtonEvent: {
+        const struct SurviveSimpleButtonEvent * button_event = survive_simple_get_button_event(
+          &event);
+        auto obj = button_event->object;
+        sensor_msgs::msg::Joy joy_msg;
+        // The device may have been destroyed since the event was queued:
+        // read it under the simple API's lock, and only while it is alive
+        // (patches/0020).
+        survive_simple_lock(actx_);
+        const bool alive = survive_simple_get_survive_object(obj) != nullptr;
+        if (alive) {
+          joy_msg.header.frame_id = survive_simple_serial_number(obj);
           joy_msg.axes.resize(SURVIVE_MAX_AXIS_COUNT * 2);
           joy_msg.buttons.resize(SURVIVE_BUTTON_MAX * 2);
           int64_t mask = survive_simple_object_get_button_mask(obj);
@@ -681,81 +916,118 @@ void Component::work()
           for (int i = 0; i < mask && i < static_cast<int>(joy_msg.buttons.size()); i++) {
             joy_msg.buttons[i] = (mask >> i) & 1;
           }
-          joy_publisher_->publish(joy_msg);
-          break;
         }
+        survive_simple_unlock(actx_);
+        if (alive) {
+          joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
+          joy_publisher_->publish(joy_msg);
+        }
+        break;
+      }
 
-      // TYPE: Configuration update
-      case SurviveSimpleEventType_ConfigEvent: {
-          const struct SurviveSimpleConfigEvent * config_event = survive_simple_get_config_event(
-            &event);
-          diagnostic_msgs::msg::KeyValue cfg_msg;
+    // TYPE: Configuration update
+    case SurviveSimpleEventType_ConfigEvent: {
+        const struct SurviveSimpleConfigEvent * config_event = survive_simple_get_config_event(
+          &event);
+        // cfg points into the device's SurviveObject, which libsurvive
+        // frees when the device goes away; the simple API sets it to NULL
+        // for a queued event (patches/0020), and holding its lock while the
+        // object is alive keeps it valid for the copy.
+        diagnostic_msgs::msg::KeyValue cfg_msg;
+        survive_simple_lock(actx_);
+        const bool alive = config_event->cfg != nullptr &&
+          survive_simple_get_survive_object(config_event->object) != nullptr;
+        if (alive) {
           cfg_msg.key = survive_simple_serial_number(config_event->object);
           cfg_msg.value = config_event->cfg;
+        }
+        survive_simple_unlock(actx_);
+        if (alive) {
           cfg_publisher_->publish(cfg_msg);
-          break;
         }
-
-      // TYPE: Device add event
-      case SurviveSimpleEventType_DeviceAdded: {
-          const struct SurviveSimpleObjectEvent * object_event = survive_simple_get_object_event(
-            &event);
-          RCLCPP_INFO(
-            this->get_logger(), "A new device %s was added at time %lf",
-            survive_simple_serial_number(object_event->object),
-            this->get_ros_time("connect", object_event->time).seconds()
-          );
-          break;
-        }
-
-      // TYPE: no-op
-      case SurviveSimpleEventType_None: {
-          break;
-        }
-
-      // We should never get here.
-      default:
-        RCLCPP_WARN(this->get_logger(), "Unknown event");
         break;
-    }
+      }
 
-    // Always update the base stations
-    auto time_now = this->get_clock()->now();
-    if (time_now.seconds() - last_base_station_update_.seconds() > lighthouse_rate_) {
-      last_base_station_update_ = time_now;
+    // TYPE: Device add event
+    case SurviveSimpleEventType_DeviceAdded: {
+        const struct SurviveSimpleObjectEvent * object_event = survive_simple_get_object_event(
+          &event);
+        RCLCPP_INFO(
+          this->get_logger(), "A new device %s was added at time %lf",
+          survive_simple_serial_number(object_event->object),
+          this->get_ros_time("connect", object_event->time).seconds()
+        );
+        break;
+      }
+
+    // TYPE: no-op
+    case SurviveSimpleEventType_None: {
+        break;
+      }
+
+    // We should never get here.
+    default:
+      RCLCPP_WARN(this->get_logger(), "Unknown event");
+      break;
+  }
+}
+
+void Component::work()
+{
+  RCLCPP_INFO(this->get_logger(), "Start listening for events..");
+
+  bool running = true;
+  while (running && rclcpp::ok() && !stopping_) {
+    // Wait (100 ms at most) for libsurvive to signal anything, then handle all
+    // of it: every queued event, then the latest pose of every object with an
+    // update. One event per wake-up starved the trackers later in libsurvive's
+    // list, since its pose updates are served first-flagged-first.
+    survive_simple_wait_for_update(actx_);
+    running = drain_simple_events(
+      actx_, [this](const SurviveSimpleEvent & event) {handle_event(event);});
+
+    // Re-send every solved lighthouse's static transform every lighthouse_rate
+    // seconds. This and the gates below run on the steady clock: a wall-clock
+    // step back (chrony) used to silence them for as long as the step.
+    const double mono_s = mono_now();
+    if (lighthouse_gate_.due(mono_s)) {
       for (const SurviveSimpleObject * it = survive_simple_get_first_object(actx_); it != 0;
         it = survive_simple_get_next_object(actx_, it))
       {
         if (survive_simple_object_get_type(it) == SurviveSimpleObject_LIGHTHOUSE) {
-          SurvivePose pose = {};
-          auto timecode = survive_simple_object_get_latest_pose(it, &pose);
-          if (timecode > 0) {
-            geometry_msgs::msg::TransformStamped pose_msg;
-            pose_msg.header.stamp = this->get_ros_time("lighthouse", timecode);
-            pose_msg.header.frame_id = tracking_frame_;
-            pose_msg.child_frame_id = survive_simple_serial_number(it);
-            ros_from_pose(&pose_msg.transform, pose);
-            tf_static_broadcaster_->sendTransform(pose_msg);
-          }
+          publish_lighthouse_tf(it);
         }
       }
     }
 
-    // Publish diagnostics at a decimated rate. The loop is event-driven, so gate
-    // on wall-clock seconds (compared as doubles, matching the base-station gate
-    // above) rather than on rclcpp::Time subtraction, which would require matching
-    // clock sources. survive_simple_wait_for_event() wakes at least every 100 ms
-    // (its condvar timeout) even when no events arrive, so a stalled/lost tracker
-    // still gets diagnostics published at up to ~10 Hz — reporting the degradation
-    // (rising pose_age_s) rather than looking like a dead node. A diagnostics_rate
-    // above ~10 Hz is therefore capped by that wake interval during event starvation.
-    if (publish_diagnostics_ && diagnostics_rate_ > 0.0) {
-      const double now_s = this->get_clock()->now().seconds();
-      if (now_s - last_diag_update_s_ >= 1.0 / diagnostics_rate_) {
-        last_diag_update_s_ = now_s;
-        publish_diagnostics();
-      }
+    // Publish diagnostics at a decimated rate. survive_simple_wait_for_update()
+    // wakes at least every 100 ms (its condvar timeout) even when no events
+    // arrive, so a stalled/lost tracker still gets diagnostics published at up
+    // to ~10 Hz — reporting the degradation (rising pose_age_s) rather than
+    // looking like a dead node. A diagnostics_rate above ~10 Hz is therefore
+    // capped by that wake interval during event starvation.
+    if (publish_diagnostics_ && diagnostics_rate_ > 0.0 && diagnostics_gate_.due(mono_s)) {
+      publish_diagnostics();
     }
+
+    // Restart watchdogs, at most every 100 ms and whatever publish_diagnostics says.
+    if (watchdog_gate_.due(mono_s)) {
+      check_watchdogs();
+    }
+  }
+
+  // The loop ends when ROS shuts down, when the node is destroyed, or when
+  // libsurvive's poll thread stopped: any SV_ERROR (an unknown lightcap report,
+  // a transfer that cannot be submitted on a reopen, ...) makes survive_poll
+  // fail and the simple API report Shutdown. Nothing is tracked from then on,
+  // and a process that keeps spinning is never respawned: leave, loudly.
+  if (rclcpp::ok() && !stopping_) {
+    SurviveContext * ctx = survive_simple_get_ctx(actx_);
+    exit_for_respawn(
+      kLibsurviveStoppedExitCode,
+      std::format(
+        "libsurvive stopped (error {}): its poll thread exited, no tracker is tracked any more",
+        static_cast<int>(ctx->currentError)));
   }
 }
 

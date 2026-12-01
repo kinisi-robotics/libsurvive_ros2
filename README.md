@@ -34,7 +34,8 @@ parameter `tracking_status_topic`) so a consumer that gates on tracking quality 
 must refuse to start, or abort, an episode while the pose is IMU dead-reckoning — can subscribe to one small
 topic instead of filtering the array.
 
-Per tracker (`libsurvive/tracker/<serial>`; level OK = light-tracked, WARN = IMU dead-reckoning, ERROR = no pose):
+Per tracker (`libsurvive/tracker/<serial>`; level OK = light-tracked, WARN = IMU dead-reckoning, ERROR = no pose
+or disconnected):
 
 | key | meaning |
 |---|---|
@@ -50,6 +51,10 @@ Per tracker (`libsurvive/tracker/<serial>`; level OK = light-tracked, WARN = IMU
 | `hit_age_s` | seconds since the last *raw* lightcap hit from any base station (`inf` if never); drives the wedge restart |
 | `calibration_frozen` | `true` once the calibration is read-only for this process (record mode, or after `freeze_calibration`) |
 | `lh_hits_500ms`, `lh_solved_500ms` | per base station `LHB-xxxx=n` raw sweep hits / solved sweeps in the last 500 ms |
+| `connected` | `false` once libsurvive closed the device (unplugged, USB reset) and no device with this serial came back; the row then stays at ERROR with `pose_source=none` |
+| `imu_age_s` | seconds since the last IMU sample (`inf` if never); drives the lost-device restart |
+| `wedge_restart_after_s`, `device_lost_restart_after_s` | the configured restart thresholds |
+| `poses_published`, `pose_rate_hz` | poses broadcast on `/tf` for this tracker since the process started, and their rate over the last 500 ms. libsurvive reports at most 250 Hz per tracker (`imu_freq`); every wake-up of the node's worker publishes the latest new pose of every tracker |
 
 Per base station (`libsurvive/lighthouse/<serial>`): the calibration flags and variance as before, plus
 `hits_500ms`, `solved_sweeps_500ms`, `visible`, and `ootx_conflict_id` / `ootx_conflict_count`. A base
@@ -59,22 +64,65 @@ station whose channel is also used by a foreign station is reported at level ERR
 file is never written, lighthouse poses are never nudged, and a foreign OOTX id on a configured channel is
 logged and flagged instead of overwriting the stored slot (see `patches/README.md`).
 
+**Freezing a per-session calibration.** A node launched with `--force-calibrate` solves the room from scratch;
+the `freeze_calibration` service (`std_srvs/Trigger`) then writes the solve to the config file and locks it for
+the rest of the process. It holds libsurvive's context lock while it checks and writes, so a solve in progress
+cannot change the calibration under it. The config file is written to `<file>.tmp`, fsynced and renamed over the
+old one (`patches/0021`), so a crash or power cut leaves the old file or the new one, never a truncated one; the
+`calibration_marker_file` (if set) is written the same way. The service returns `success=false`, and freezes
+nothing, when no base station is solved, when fewer than `expected_lighthouses` (default 0: no count required)
+are, or when the file cannot be written; the message names the stations seen but not solved. It also returns
+`success=false` when the calibration froze but the marker file could not be written, since a respawn would then
+solve from scratch again. A calibration that is already frozen returns `success=true` with a message that starts
+with `already frozen`, and also writes the marker if it is configured and missing.
+
 **Occlusion self-heal.** A tracker that loses all light for `light_relock_timeout_s` (default 3 s) while
 still reporting IMU gets the lightcap mode switch re-sent by the driver — the same USB feature report a
 fresh process sends at startup. Set the parameter `<= 0` to disable. `light_relock_force_interval_s`
 (default off) is a test knob that relocks periodically regardless of light.
 
-**Wedge restart (last resort).** Live testing showed the mode switch alone does not recover a wedged T20: the
-firmware acknowledges it (`LightcapMode 2 -> 2`) but the lightcap interface stays silent while the IMU
-interface streams on, indefinitely. The only cure ever observed is a fresh device open, and libsurvive has no
-working internal reopen path. So when a tracker has been IMU-only for `wedge_restart_after_s` (**off by default**; the kinisi `umi.launch.py` sets 20 s together with `respawn=True`)
-after at least `wedge_restart_min_relocks` (default 2) relocks, the node logs FATAL and exits with status 75.
-"IMU-only" here means raw lightcap silence (`hit_age_s`), counted from process start if no light ever arrived —
-the wedge has been seen to strike on a fresh device open (12 sweeps, then silence) and the next open cured it;
-launch it with `respawn=True` (the kinisi `umi.launch.py` does) and it is back within a few seconds. A tracker
-that is genuinely covered for longer than that restarts on the same schedule until light returns — harmless,
-but expect it. Set `wedge_restart_after_s <= 0` to disable. `--record <path>` in `driver_args` is rewritten to
-`<path>.<YYYYmmdd-HHMMSS>` per start so a respawn does not truncate the recording of the run that wedged.
+**Unplug and replug.** libsurvive frees a device's state when it closes it (unplug, USB reset, reopen).
+`patches/0020` makes libsurvive's simple API forget that state at that moment, and the node never reads it
+again: the tracker's row stays, at ERROR with `connected=false`, until the tracker comes back. A replugged
+tracker is a new device with the same serial, and its row replaces the old one.
+
+**Restarts for a respawn.** Some failures only a fresh process cures. The node then logs FATAL with the reason
+and exits with a non-zero status, so launch it with `respawn=True` (the kinisi UMI launch does):
+
+| status | when |
+|---|---|
+| 70 | libsurvive's poll thread stopped (any libsurvive error does that, for example an unknown lightcap report or a transfer that cannot be submitted on a reopen). Always on: the node tracks nothing from then on. |
+| 74 | lost device: a tracker that delivered IMU in this process has had none for `device_lost_restart_after_s` (default 10 s; `<= 0` disables) |
+| 75 | wedge: see below (off by default) |
+| 78 | the libsurvive context could not be created from `driver_args` (the node does not start) |
+
+*Lost device.* A tracker that drops off the bus (`LIBUSB_TRANSFER_NO_DEVICE`, a USB port reset) or hangs is
+closed and never reopened by libsurvive, and the wedge restart cannot catch it, because relocks need IMU. The
+IMU streams whether or not the tracker sees light, so IMU silence means the device itself is gone. A clean
+unplug counts too: software cannot tell a pulled cable from a port reset, both are `LIBUSB_TRANSFER_NO_DEVICE`.
+A replug within the window cancels the restart. It costs at most one restart per vanished tracker: the
+respawned process only watches trackers it has heard from, so a tracker that stays unplugged does not restart
+it again, and one that is back on the bus is enumerated afresh.
+
+**Wedge restart (last resort, off by default).** Live testing showed the mode switch alone does not recover a
+wedged T20: the firmware acknowledges it (`LightcapMode 2 -> 2`) but the lightcap interface stays silent while
+the IMU interface streams on. The likely cause is libsurvive dropping the lightcap endpoint's transfer after a
+1 s timeout in the dark (upstream [#378](https://github.com/collabora/libsurvive/pull/378)); with that endpoint
+fixed, darkness should no longer wedge a tracker, and this restart should not be needed. It is kept as a last
+resort: when a tracker has seen no raw lightcap (`hit_age_s`, counted from process start if no light ever
+arrived) for `wedge_restart_after_s` after at least `wedge_restart_min_relocks` (default 2) relocks, the node
+exits with status 75. **It never restarts while another tracker is light-tracked**: a restart re-enumerates
+every device, so it would cut a working tracker for one that may just be in the dark (a hand not in use, a
+gripper face down). With every tracker dark (base stations off, all covered), it still restarts every
+`wedge_restart_after_s`. Set `wedge_restart_after_s <= 0` to disable.
+
+**Recordings, timers and topics.** `--record <path>` in `driver_args` gets a per-start stamp before the file's
+extensions (`run.rec.gz` becomes `run.<YYYYmmdd-HHMMSS>.rec.gz`), so a respawn does not truncate the recording of
+the run that restarted, and a `.gz` name is still compressed by libsurvive. The diagnostics, lighthouse and
+watchdog timers run on the steady clock, so a wall-clock step cannot silence them. A base station's static
+transform is published only once its pose is solved (an unsolved one is all zeros, which tf2 rejects). IMU
+messages carry no orientation (`orientation_covariance[0] = -1`, REP 145), and the node's IMU hook passes every
+sample on to the hook installed before it (the global scene solver's, while calibrating).
 
 # Installation instructions
 

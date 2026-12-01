@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nitheesh Kumar <31176710+snknitheesh@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:17:09 +0000
+Subject: [PATCH] kinisi: write the config file atomically, and durably when
+ freezing
+
+config_save() truncated the file and rewrote it in place, so a crash,
+an _exit or a full disk mid-write left a truncated config (the
+calibration). Write <path>.tmp and rename it over the file instead.
+survive_calibration_freeze() also fsyncs the file and its directory,
+and freezes nothing when the file cannot be written.
+---
+ include/libsurvive/survive.h |  5 ++-
+ src/survive.c                |  8 +++--
+ src/survive_config.c         | 69 ++++++++++++++++++++++++++++++++----
+ src/survive_config.h         |  3 ++
+ 4 files changed, 75 insertions(+), 10 deletions(-)
+
+diff --git a/include/libsurvive/survive.h b/include/libsurvive/survive.h
+index 02e3e8c..e6af70c 100644
+--- a/include/libsurvive/survive.h
++++ b/include/libsurvive/survive.h
+@@ -719,7 +719,10 @@ SURVIVE_EXPORT bool survive_calibration_frozen(const SurviveContext *ctx);
+  * Freeze the calibration now, at runtime: write the current lighthouse calibration to the config file one last
+  * time, then set disable-calibrate so that from here on nothing modifies it in memory or on disk (see
+  * survive_calibration_frozen). Lets a session solve the room from scratch (--force-calibrate) and then lock the
+- * result in without restarting the context, so the world frame is kept. Returns false if already frozen.
++ * result in without restarting the context, so the world frame is kept. The file is written durably (a temporary
++ * file fsynced and renamed over it). Returns false if already frozen, or if the file could not be written, in which
++ * case nothing is frozen. Call it with the context lock held (survive_get_ctx_lock): the solvers update the
++ * calibration it writes under that lock.
+  */
+ SURVIVE_EXPORT bool survive_calibration_freeze(SurviveContext *ctx);
+ 
+diff --git a/src/survive.c b/src/survive.c
+index b1225c8..1424272 100644
+--- a/src/survive.c
++++ b/src/survive.c
+@@ -902,8 +902,12 @@ SURVIVE_EXPORT bool survive_calibration_freeze(SurviveContext *ctx) {
+ 	for (int i = 0; i < ctx->activeLighthouses; i++) {
+ 		solved += ctx->bsd[i].PositionSet && ctx->bsd[i].OOTXSet;
+ 	}
+-	// Persist first: config_save() becomes a no-op the moment the flag is set.
+-	config_save(ctx);
++	// Persist first: config_save() becomes a no-op the moment the flag is set. If the file cannot be written,
++	// freeze nothing: the caller may retry, and a respawn would otherwise come up frozen on a stale file.
++	if (!config_save_durable(ctx)) {
++		SV_WARN("Calibration not frozen: the config file could not be written");
++		return false;
++	}
+ 	survive_configi(ctx, "disable-calibrate", SC_OVERRIDE | SC_SET, 1);
+ 	SV_INFO("Calibration frozen at the caller's request with %d/%d lighthouses solved; the config file was written "
+ 			"once and will not change again for the life of this context",
+diff --git a/src/survive_config.c b/src/survive_config.c
+index 15cdd2f..4e4b4ef 100644
+--- a/src/survive_config.c
++++ b/src/survive_config.c
+@@ -14,6 +14,11 @@
+ #include <errno.h>
+ #include <stdarg.h>
+ #include <sys/stat.h>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <libgen.h>
++#include <unistd.h>
++#endif
+ 
+ //Static-time registration system.
+ 
+@@ -759,7 +764,25 @@ const char *survive_config_file_path(struct SurviveContext *ctx, char *path) {
+ 
+ // struct SurviveContext
+ SurviveContext *survive_context;
+-void config_save(SurviveContext *ctx) {
++// fsync the directory holding `path`, so a rename into it survives a power cut.
++static void fsync_parent_dir(const char *path) {
++#ifndef _WIN32
++	char dir[FILENAME_MAX];
++	snprintf(dir, sizeof(dir), "%s", path);
++	int fd = open(dirname(dir), O_RDONLY);
++	if (fd >= 0) {
++		fsync(fd);
++		close(fd);
++	}
++#else
++	(void)path;
++#endif
++}
++
++// Write the config to `<path>.tmp` and rename it over `path`: a crash, an _exit or a full disk mid-write leaves
++// the previous file whole instead of a truncated one. `durable` also fsyncs the file and its directory, so the
++// write survives a power cut; callers that save often (every lighthouse update while calibrating) skip that.
++static bool config_save_impl(SurviveContext *ctx, bool durable) {
+ 	// A frozen calibration is never written back: the file is the operator's blessed record of the room and a
+ 	// recording session must not be able to alter it (nor truncate it on a full disk).
+ 	if (survive_calibration_frozen(ctx)) {
+@@ -768,23 +791,28 @@ void config_save(SurviveContext *ctx) {
+ 			SV_INFO("disable-calibrate is set; the config file will not be written");
+ 			warnedOnce = true;
+ 		}
+-		return;
++		return false;
+ 	}
+ 
+ 	char path[FILENAME_MAX] = "";
+ 	survive_config_file_path(ctx, path);
++	if (strcmp(path, "/dev/null") == 0) {
++		return true;
++	}
+ 
+-	FILE *f = fopen(path, "w");
++	char tmp_path[FILENAME_MAX + 8] = "";
++	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
++	FILE *f = fopen(tmp_path, "w");
+ 
+ 	if (f == 0) {
+ 		static bool warnedOnce = false;
+-		if (!warnedOnce && strcmp(path, "/dev/null") != 0) {
++		if (!warnedOnce) {
+ 			SV_WARN("Could not open '%.512s' for writing; settings and calibration will not persist. This typically "
+ 					"happens if the path doesn't exist or root owns the file.",
+-					path);
++					tmp_path);
+ 			warnedOnce = true;
+ 		}
+-		return;
++		return false;
+ 	}
+ 
+ 	write_config_group(f, ctx->global_config_values, NULL);
+@@ -797,9 +825,36 @@ void config_save(SurviveContext *ctx) {
+ 		}
+ 	}
+ 
+-	fclose(f);
++	bool ok = fflush(f) == 0 && ferror(f) == 0;
++#ifndef _WIN32
++	if (ok && durable) {
++		ok = fsync(fileno(f)) == 0;
++	}
++#endif
++	ok = fclose(f) == 0 && ok;
++#ifdef _WIN32
++	if (ok) {
++		remove(path); // rename() does not replace an existing file on Windows
++	}
++#endif
++	if (ok) {
++		ok = rename(tmp_path, path) == 0;
++	}
++	if (!ok) {
++		SV_WARN("Could not write '%.512s' (%s); the previous file is kept.", path, strerror(errno));
++		remove(tmp_path);
++		return false;
++	}
++	if (durable) {
++		fsync_parent_dir(path);
++	}
++	return true;
+ }
+ 
++void config_save(SurviveContext *ctx) { config_save_impl(ctx, false); }
++
++bool config_save_durable(SurviveContext *ctx) { return config_save_impl(ctx, true); }
++
+ void print_json_value(char *tag, char **values, uint16_t count) {
+ 	uint16_t i = 0;
+ 	for (i = 0; i < count; ++i) {
+diff --git a/src/survive_config.h b/src/survive_config.h
+index a461ea8..ceab161 100644
+--- a/src/survive_config.h
++++ b/src/survive_config.h
+@@ -60,7 +60,10 @@ void config_set_lighthouse(config_group* lh_config, BaseStationData* bsd, uint8_
+ bool config_read_lighthouse(config_group *lh_config, BaseStationData *bsd, uint8_t idx);
+ 
+ void config_read(SurviveContext* sctx, const char* path);
++// Writes the config file atomically (a temporary file renamed over it). No-op when the calibration is frozen.
+ void config_save(SurviveContext *ctx);
++// Like config_save, and also fsyncs the file and its directory. False if nothing was written.
++bool config_save_durable(SurviveContext *ctx);
+ 
+ FLT config_set_float(config_group *cg, const char *tag, FLT value);
+ uint32_t config_set_uint32(config_group *cg, const char *tag, uint32_t value);

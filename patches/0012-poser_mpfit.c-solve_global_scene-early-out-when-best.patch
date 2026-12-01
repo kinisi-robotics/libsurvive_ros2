@@ -1,0 +1,40 @@
+From 401b45467bc2c22c421ef2cb72b2ab42dd95af57 Mon Sep 17 00:00:00 2001
+From: Thomas Thron <tt@brandenburg-labs.com>
+Date: Mon, 21 Oct 2024 13:39:24 +0200
+Subject: [PATCH 12/16] poser_mpfit.c: solve_global_scene: early out when
+ bestObjForCal == -1
+
+Without it, a global scene solve in which no stored scene qualifies as
+the reference object reads gss->scenes[-1] (out of bounds) and runs the
+solve on it.
+
+Carried by libsurvive_ros2: the global scene solver runs during every
+per-session calibration on the UMI rig.
+
+Upstream: https://github.com/collabora/libsurvive/commit/721a58d27cb4c0036848ca7120ab41dbff643c87
+(on master after our pin 32cf62c). Drop when the pin includes it.
+---
+ src/poser_mpfit.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/poser_mpfit.c b/src/poser_mpfit.c
+index ce04063..3c0ed5b 100644
+--- a/src/poser_mpfit.c
++++ b/src/poser_mpfit.c
+@@ -882,6 +882,13 @@ bool solve_global_scene(struct SurviveContext *ctx, MPFITData *d, PoserDataGloba
+ 		}
+ 	}
+ 
++	// in some cases my setup did not found a bestObjForCal...
++	// maybe my Controller was just hidden
++	if (bestObjForCal == -1) {
++		SV_VERBOSE(10, "No best object for fixing found");
++		return false;
++	}
++
+ 	SV_VERBOSE(10, "Best object for fixing was %s (%d)", survive_colorize(gss->scenes[bestObjForCal].so->codename),
+ 			   bestObjForCal);
+ 	SurvivePose *opt_cameras = survive_optimizer_get_camera(&mpfitctx);
+-- 
+2.53.0
+

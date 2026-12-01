@@ -1,0 +1,41 @@
+From 240a09dcd51cdbeca9c3da6e3b6c7093d6c9de67 Mon Sep 17 00:00:00 2001
+From: Mark Stalzer <you@example.com>
+Date: Fri, 13 Mar 2026 08:48:06 -0400
+Subject: [PATCH 06/11] driver_vive: clear_halt before submit_transfer in
+ AttachInterface
+
+A stalled USB endpoint must be cleared before resubmitting a transfer.
+Without libusb_clear_halt(), libusb_submit_transfer() will return
+LIBUSB_ERROR_PIPE (-9) on any endpoint left halted from a previous
+session or failed transfer, causing the interface attachment to fail.
+
+Carried by libsurvive_ros2: without it, an endpoint left halted by an
+earlier session or a failed transfer makes the first submit in
+AttachInterface fail with LIBUSB_ERROR_PIPE on open, reopen or replug.
+That SV_ERROR stops libsurvive's poll thread for good: the ROS node stays
+up and publishes nothing.
+
+Upstream: https://github.com/collabora/libsurvive/commit/08b0d8c7130c464a3d702c42165021114c2b8f7d
+(https://github.com/collabora/libsurvive/pull/356; on master after our
+pin 32cf62c). Drop when the pin includes it.
+---
+ src/driver_vive.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/driver_vive.c b/src/driver_vive.c
+index 9af7da5..2a4c37d 100755
+--- a/src/driver_vive.c
++++ b/src/driver_vive.c
+@@ -733,6 +733,9 @@ static int AttachInterface(SurviveViveData *sv, struct SurviveUSBInfo *usbObject
+ 								   0);
+ 
+ 	iface->last_submit_time = OGGetAbsoluteTimeUS();
++
++	libusb_clear_halt(devh, endpoint_num);
++
+ 	int rc = libusb_submit_transfer(tx);
+ 	if (rc) {
+ 		SV_ERROR(SURVIVE_ERROR_HARWARE_FAULT, "Error: Could not submit transfer for %s 0x%02x (Code %d, %s)", hname,
+-- 
+2.53.0
+

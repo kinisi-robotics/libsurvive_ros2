@@ -1,0 +1,262 @@
+From 039d904a1290239e728cce45f0956a694d4f5ca0 Mon Sep 17 00:00:00 2001
+From: Brennand Pierce <bren@bearrobotics.ai>
+Date: Tue, 1 Dec 2026 01:13:36 +0000
+Subject: [PATCH 18/18] test_cases: cover dropping a destroyed tracker's
+ global-solver scenes
+
+global_scene_solver_test compiles driver_global_scene_solver.c, lets
+survive_startup register the solver as in the library, and solves with
+a fake poser that records the scenes it is given, comparing their
+objects by pointer only (it never dereferences a scene object). free()
+in the solver's file is counted for the solver's own struct.
+
+- a destroyed tracker's scene is dropped at destroy time, before a
+  reopened tracker can be handed its address;
+- after a reopen, the solve sees only the live tracker's scenes;
+- with every scene's tracker gone and another connected, the solve runs
+  with no scenes;
+- with every tracker gone, no solve runs;
+- survive_close frees the solver exactly once: with a later chained
+  disconnect hook and devices left (after the last device), with a
+  later hook and no device, and with no later hook (unhooked); the
+  disconnect calls made while closing reach the hooks before and after
+  the solver's, and none runs after the solver is freed while it is
+  still chained.
+
+Each case checks that exactly one solver is registered and, for the
+unhook case, that the solver's hook is the newest before closing, so a
+second solver (a plugin build registering its own) cannot hide which
+close branch ran.
+
+Carried by libsurvive_ros2 with patch 0017, which it tests. Not built by
+libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
+kinisi_ros builds and runs it with Bazel. Drop with 0017.
+---
+ src/test_cases/CMakeLists.txt             |   3 +
+ src/test_cases/global_scene_solver_test.c | 200 ++++++++++++++++++++++
+ 2 files changed, 203 insertions(+)
+ create mode 100644 src/test_cases/global_scene_solver_test.c
+
+diff --git a/src/test_cases/CMakeLists.txt b/src/test_cases/CMakeLists.txt
+index 7fa8049..cbb5de0 100644
+--- a/src/test_cases/CMakeLists.txt
++++ b/src/test_cases/CMakeLists.txt
+@@ -16,6 +16,9 @@ IF(NOT WIN32 AND NOT USE_HIDAPI)
+     LIST(APPEND SURVIVE_TESTS driver_vive_transfer_test)
+     set(driver_vive_transfer_test_ADDITIONAL_SRCS mock_libusb.c)
+ endif()
++
++# Compiles driver_global_scene_solver.c into the test (its solve is static) and solves with a fake poser.
++LIST(APPEND SURVIVE_TESTS global_scene_solver_test)
+ SET(SURVIVE_TESTS_EXE)
+ foreach(test ${SURVIVE_TESTS})
+     list(APPEND SURVIVE_TESTS_EXE test-${test})
+diff --git a/src/test_cases/global_scene_solver_test.c b/src/test_cases/global_scene_solver_test.c
+new file mode 100644
+index 0000000..ce8b8ed
+--- /dev/null
++++ b/src/test_cases/global_scene_solver_test.c
+@@ -0,0 +1,200 @@
++/* Tests for the global scene solver's stored scenes, driver_global_scene_solver.c, when a tracker is destroyed
++ * (unplug, USB reset, reopen), and for its disconnect hook when libsurvive closes.
++ *
++ * driver_global_scene_solver.c is compiled into this test (run_optimization is static), and survive_startup registers
++ * it as in the library. Solves go to a fake poser that only records what it was given, so no recording or real solve
++ * is needed. free() in the solver's file is counted for the solver's own struct, to check close frees it.
++ *
++ * What it guards (libsurvive_ros2 patch 0017):
++ * - a destroyed tracker's scenes are dropped when it is destroyed, before any new object can take its address (a
++ *   reopen often gets the freed block back, so a scene can never be judged alive by its pointer);
++ * - a solve hands the poser only scenes of live trackers;
++ * - with every tracker gone, no solve runs (the poser would be handed a freed ctx->objs[0]);
++ * - survive_close frees the solver whether or not a later disconnect hook chains to its own, and the disconnect calls
++ *   made while closing still reach the hooks before and after it.
++ */
++#include <stdlib.h>
++
++static const void *tracked_gss;
++static int tracked_gss_frees;
++static void counting_free(void *p) {
++	if (p != 0 && p == tracked_gss)
++		tracked_gss_frees++;
++	free(p);
++}
++#define free counting_free
++#include "../driver_global_scene_solver.c"
++#undef free
++
++#include "../survive_default_devices.h"
++#include "test_case.h"
++
++static int fake_poser_solves;
++static size_t fake_poser_scenes_cnt;
++static int fake_poser_foreign_scenes;
++static const SurviveObject *fake_poser_expected_so;
++
++/* Compares pointers only: it never dereferences a scene object, which may be freed. */
++static int fake_poser(SurviveObject *so, PoserData *pd) {
++	if (pd->pt != POSERDATA_GLOBAL_SCENES)
++		return 0;
++	PoserDataGlobalScenes *pgss = (PoserDataGlobalScenes *)pd;
++	fake_poser_solves++;
++	fake_poser_scenes_cnt = pgss->scenes_cnt;
++	for (size_t i = 0; i < pgss->scenes_cnt; i++) {
++		if (pgss->scenes[i].so != fake_poser_expected_so)
++			fake_poser_foreign_scenes++;
++	}
++	/* A failed solve: run_optimization then leaves the scenes alone. */
++	return -1;
++}
++
++/* Disconnect hooks installed before the solver's (earlier) and after it (later, as the simple API and the node do). */
++static disconnect_process_func earlier_prior, later_prior;
++static int earlier_calls, later_calls;
++/* Set when a hook runs after the solver was freed: the free must come after the last chained call. */
++static bool hook_after_free;
++static void earlier_hook(SurviveObject *so) {
++	earlier_calls++;
++	hook_after_free |= tracked_gss_frees != 0;
++	if (earlier_prior)
++		earlier_prior(so);
++}
++static void later_hook(SurviveObject *so) {
++	later_calls++;
++	hook_after_free |= tracked_gss_frees != 0;
++	if (later_prior)
++		later_prior(so);
++}
++
++static int solver_closes(const SurviveContext *ctx) {
++	int n = 0;
++	for (int i = 0; i < ctx->driver_ct; i++)
++		n += ctx->drivercloses[i] == DriverRegGlobalSceneSolverClose;
++	return n;
++}
++
++/* A context as survive_startup leaves it, with the solver registered on top of earlier_hook. */
++static SurviveContext *start(void) {
++	tracked_gss = 0;
++	tracked_gss_frees = 0;
++	earlier_calls = later_calls = 0;
++	earlier_prior = later_prior = 0;
++	hook_after_free = false;
++
++	SurviveContext *ctx = survive_init(0, 0);
++	if (ctx == 0)
++		return 0;
++	earlier_prior = survive_install_disconnect_fn(ctx, earlier_hook);
++	survive_startup(ctx);
++	ctx->PoserFn = fake_poser;
++	/* Exactly this file's solver: a second one (e.g. a plugin build registering its own) would hide which hook is
++	   newest. */
++	if (solver_closes(ctx) != 1) {
++		fprintf(stderr, "expected one global scene solver, found %d\n", solver_closes(ctx));
++		return 0;
++	}
++	tracked_gss = survive_get_driver_by_closefn(ctx, DriverRegGlobalSceneSolverClose);
++	return ctx;
++}
++
++static SurviveObject *add_tracker(SurviveContext *ctx, const char *codename) {
++	SurviveObject *so = survive_create_device(ctx, "TST", 0, codename, 0);
++	survive_add_object(ctx, so);
++	return so;
++}
++
++TEST(GlobalSceneSolver, DestroyedTrackersScenesAreDroppedAtOnce) {
++	SurviveContext *ctx = start();
++	ASSERT_EQ(ctx != 0, 1);
++	global_scene_solver *gss = (global_scene_solver *)tracked_gss;
++	ASSERT_EQ(gss != 0, 1);
++
++	SurviveObject *stays = add_tracker(ctx, "T20");
++	SurviveObject *goes = add_tracker(ctx, "T21");
++	gss->scenes[0].so = stays;
++	gss->scenes[1].so = goes;
++	gss->scenes[2].so = stays;
++	gss->scenes_cnt = 3;
++
++	/* The tracker goes away: its scene is dropped right then, before a reopen can be handed its address. */
++	survive_destroy_device(goes);
++	TEST_PRINTF("after destroy: stored %d\n", (int)gss->scenes_cnt);
++	ASSERT_EQ((int)gss->scenes_cnt, 2);
++	ASSERT_EQ(gss->scenes[0].so == stays, 1);
++	ASSERT_EQ(gss->scenes[1].so == stays, 1);
++
++	/* A reopen: a new object, which may well have the destroyed one's address. The solve sees only the live scenes. */
++	SurviveObject *reopened = add_tracker(ctx, "T21");
++	fake_poser_expected_so = stays;
++	run_optimization(gss);
++	TEST_PRINTF("solve 1: solves %d, scenes given %d, foreign %d\n", fake_poser_solves, (int)fake_poser_scenes_cnt,
++				fake_poser_foreign_scenes);
++	ASSERT_EQ(fake_poser_solves, 1);
++	ASSERT_EQ((int)fake_poser_scenes_cnt, 2);
++	ASSERT_EQ(fake_poser_foreign_scenes, 0);
++
++	/* Every stored scene's tracker gone, another tracker connected: the solve runs with no scenes. */
++	survive_destroy_device(stays);
++	ASSERT_EQ((int)gss->scenes_cnt, 0);
++	run_optimization(gss);
++	TEST_PRINTF("solve 2: solves %d, scenes given %d\n", fake_poser_solves, (int)fake_poser_scenes_cnt);
++	ASSERT_EQ(fake_poser_solves, 2);
++	ASSERT_EQ((int)fake_poser_scenes_cnt, 0);
++
++	/* Every tracker gone: there is no object to hand the poser, so no solve runs. */
++	survive_destroy_device(reopened);
++	ASSERT_EQ((int)ctx->objs_ct, 0);
++	ASSERT_EQ(run_optimization(gss), 0);
++	ASSERT_EQ(fake_poser_solves, 2);
++
++	survive_close(ctx);
++	ASSERT_EQ(tracked_gss_frees, 1);
++	return 0;
++}
++
++TEST(GlobalSceneSolver, CloseWithALaterHookFreesAfterTheLastDevice) {
++	SurviveContext *ctx = start();
++	ASSERT_EQ(ctx != 0, 1);
++	ASSERT_EQ(tracked_gss != 0, 1);
++	later_prior = survive_install_disconnect_fn(ctx, later_hook);
++	add_tracker(ctx, "T20");
++	add_tracker(ctx, "T21");
++
++	/* Close: the solver closes first, then each device is destroyed through later_hook -> solver -> earlier_hook. */
++	survive_close(ctx);
++	TEST_PRINTF("later %d, earlier %d, frees %d\n", later_calls, earlier_calls, tracked_gss_frees);
++	ASSERT_EQ(later_calls, 2);
++	ASSERT_EQ(earlier_calls, 2);
++	ASSERT_EQ(tracked_gss_frees, 1);
++	ASSERT_EQ((int)hook_after_free, 0);
++	return 0;
++}
++
++TEST(GlobalSceneSolver, CloseWithALaterHookAndNoDeviceFrees) {
++	SurviveContext *ctx = start();
++	ASSERT_EQ(ctx != 0, 1);
++	ASSERT_EQ(tracked_gss != 0, 1);
++	later_prior = survive_install_disconnect_fn(ctx, later_hook);
++
++	survive_close(ctx);
++	ASSERT_EQ(later_calls, 0);
++	ASSERT_EQ(tracked_gss_frees, 1);
++	return 0;
++}
++
++TEST(GlobalSceneSolver, CloseWithoutALaterHookUnhooksAndFrees) {
++	SurviveContext *ctx = start();
++	ASSERT_EQ(ctx != 0, 1);
++	ASSERT_EQ(tracked_gss != 0, 1);
++	add_tracker(ctx, "T20");
++	ASSERT_EQ(ctx->disconnectproc == disconnect_fn, 1);
++
++	/* The solver's hook is the newest: Close unhooks it, so the device's disconnect goes straight to earlier_hook. */
++	survive_close(ctx);
++	TEST_PRINTF("earlier %d, frees %d\n", earlier_calls, tracked_gss_frees);
++	ASSERT_EQ(earlier_calls, 1);
++	ASSERT_EQ(tracked_gss_frees, 1);
++	ASSERT_EQ((int)hook_after_free, 1); /* freed in Close, before the device's disconnect: nothing chains to it */
++	return 0;
++}
+-- 
+2.53.0
+

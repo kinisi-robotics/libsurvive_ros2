@@ -1,0 +1,78 @@
+From 2580188c2591d8a2d2ae91d758eabf9d40a795bb Mon Sep 17 00:00:00 2001
+From: Mark Stalzer <markstalzer@hotmail.com>
+Date: Mon, 13 Jul 2026 11:03:33 -0400
+Subject: [PATCH 14/16] mp_fdjac2: guard non-finite numerical derivatives
+
+The only protection against a non-finite finite-difference derivative
+here was assert(isfinite(fjac[ij])), which a release build (-DNDEBUG)
+strips out entirely, and the two-sided derivative path had no check at
+all. If the user function returns a degenerate residual for some
+parameter value, wa[i]/fvec[i] can be non-finite, writing NaN/Inf
+straight into fjac.
+
+That NaN then poisons fnorm/ratio in mpfit()'s outer Levenberg-Marquardt
+loop. Since any comparison against NaN is false, the iteration counter
+(which only advances inside the ratio>=p0001 success branch) never
+increments, so the maxiter check that's supposed to bound the loop never
+fires. The result is an unbounded CPU spin instead of a clean failure
+return -- in our case, confirmed via gdb on a real reproduction: ~465k
+spin iterations/sec with zero progress, instead of returning MP_MAXITER.
+
+Fix: sanitize fjac to 0 on a non-finite derivative in all three
+non-debug/debug, one-sided/two-sided paths, so the column is treated as
+having no measurable gradient -- the same fallback mp_qrfac already uses
+for a zero-norm column.
+
+Carried by libsurvive_ros2: our builds use -DNDEBUG, so the assert was
+already gone and a non-finite derivative could spin the poser thread at
+full CPU instead of failing the solve.
+
+Adapted: upstream applies this on top of 0ee549c (MPFit v1.4 two-sided
+derivative), which we do not carry, so the third hunk guards the
+two-sided line as it is at our pin. 0ee549c is skipped because that
+non-debug two-sided path is unreachable here (libsurvive sets side = 2
+only together with deriv_debug) and its new line reads wa2[ij], which
+runs past wa2 for every column after the first.
+
+Upstream: https://github.com/collabora/libsurvive/commit/1b9cef68dbd4daac6f94b765df08da2446cca15f
+(https://github.com/collabora/libsurvive/pull/364; on master after our
+pin 32cf62c). Drop when the pin includes it.
+---
+ redist/mpfit/mpfit.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/redist/mpfit/mpfit.c b/redist/mpfit/mpfit.c
+index 0c8a567..cf9759e 100644
+--- a/redist/mpfit/mpfit.c
++++ b/redist/mpfit/mpfit.c
+@@ -1228,14 +1228,16 @@ static int mp_fdjac2(mp_func funct, int m, int n, int *ifree, int npar, FLT *x,
+ 					/* Non-debug path for speed */
+ 					for (i = 0; i < m; i++, ij++) {
+ 						fjac[ij] = (wa[i] - fvec[i]) / h; /* fjac[i+m*j] */
+-						assert(isfinite(fjac[ij]));
++						if (!isfinite(fjac[ij]))
++							fjac[ij] = 0;
+ 					}
+ 				} else {
+ 					/* Debug path for correctness */
+ 					for (i = 0; i < m; i++, ij++) {
+ 						FLT fjold = fjac[ij];
+ 						fjac[ij] = (wa[i] - fvec[i]) / h; /* fjac[i+m*j] */
+-						assert(isfinite(fjac[ij]));
++						if (!isfinite(fjac[ij]))
++							fjac[ij] = 0;
+ 						if ((da == 0 && dr == 0 && (fjold != 0 || fjac[ij] != 0)) ||
+ 							((da != 0 || dr != 0) && (fabs(fjold - fjac[ij]) > da + fabs(fjold) * dr))) {
+ 							fprintf(stderr, "   %10d %10.4g %10.4g %10.4g %10.4g %10.4g\n", i, fvec[i], fjold, fjac[ij],
+@@ -1264,6 +1266,8 @@ static int mp_fdjac2(mp_func funct, int m, int n, int *ifree, int npar, FLT *x,
+ 					/* Non-debug path for speed */
+ 					for (i = 0; i < m; i++, ij++) {
+ 						fjac[ij] = (fjac[ij] - wa[i]) / (2 * h); /* fjac[i+m*j] */
++						if (!isfinite(fjac[ij]))
++							fjac[ij] = 0;
+ 					}
+ 				} else {
+ 					/* Debug path for correctness */
+-- 
+2.53.0
+

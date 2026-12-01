@@ -41,8 +41,9 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 # Find the core interface library. Upstream libsurvive is pinned and then
 # patched with the series in patches/ (see patches/README.md): record-mode
 # calibration freeze, OOTX channel-conflict reporting, the light-relock
-# self-heal and two upstream robustness fixes. The patch step is idempotent
-# (the checkout is reset to the pin first) so re-running the build is safe.
+# self-heal, USB transfer-callback fixes and upstream robustness and solver
+# fixes. The patch step is idempotent (the checkout is reset to the pin
+# first) so re-running the build is safe.
 find_package(Git REQUIRED)
 file(GLOB LIBSURVIVE_PATCHES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch")
 list(SORT LIBSURVIVE_PATCHES)
@@ -151,6 +152,45 @@ if(BUILD_TESTING)
     test/test_tracking_health.cpp
     src/tracking_health.cpp)
   target_include_directories(test_tracking_health PRIVATE include)
+
+  # libsurvive's simple API after a device is destroyed (patches/0020); runs
+  # libsurvive's dummy driver, no hardware.
+  ament_add_gtest(test_simple_api_disconnect
+    test/test_simple_api_disconnect.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  add_dependencies(test_simple_api_disconnect libsurvive)
+  target_include_directories(test_simple_api_disconnect PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/include
+    ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/include/libsurvive
+    ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/include/libsurvive/redist)
+  target_link_directories(test_simple_api_disconnect PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_simple_api_disconnect -lsurvive)
+
+  # The node's process lifecycle (init failure, libsurvive stopping), no hardware.
+  ament_add_gtest(test_component_lifecycle
+    test/test_component_lifecycle.cpp
+    TIMEOUT 120
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_component_lifecycle libsurvive_ros2_component)
+
+  # The worker serves every tracker on each wake-up; libsurvive's dummy driver.
+  ament_add_gtest(test_event_drain
+    test/test_event_drain.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_event_drain libsurvive_ros2_component)
+
+  # freeze_calibration's checks and atomic config write; libsurvive's dummy driver.
+  ament_add_gtest(test_freeze_calibration
+    test/test_freeze_calibration.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_freeze_calibration libsurvive_ros2_component)
+
+  # IMU hook chain, IMU message, lighthouse TF filter; libsurvive's dummy driver.
+  ament_add_gtest(test_component_helpers
+    test/test_component_helpers.cpp
+    APPEND_LIBRARY_DIRS ${CMAKE_CURRENT_BINARY_DIR}/libsurvive-install/lib)
+  target_link_libraries(test_component_helpers libsurvive_ros2_component)
 endif()
 
 # Export all include directories and declare the package

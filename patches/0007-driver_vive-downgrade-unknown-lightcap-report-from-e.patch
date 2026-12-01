@@ -1,0 +1,48 @@
+From 0c75c4cee7e737b62f4b58758f16cebd800cfeff Mon Sep 17 00:00:00 2001
+From: Mark Stalzer <you@example.com>
+Date: Fri, 13 Mar 2026 08:25:34 -0400
+Subject: [PATCH 07/11] driver_vive: downgrade unknown lightcap report from
+ error to warning
+
+SV_ERROR with SURVIVE_ERROR_HARWARE_FAULT crashes the process when an
+unrecognised USB lightcap report ID is received. New tracker firmware
+routinely emits report IDs that older libsurvive versions do not know;
+crashing on an unrecognised ID makes libsurvive incompatible with any
+firmware newer than it was built against.
+
+The adjacent VIVE_REPORT_USB_TRACKER_LIGHTCAP_V1 case already uses
+SV_INFO and ignores the packet. Apply the same treatment to the unknown
+case: log a warning and continue so tracking on all known report types
+is unaffected.
+
+Carried by libsurvive_ros2: any SV_ERROR sets ctx->currentError, so
+survive_poll() returns non-zero and the simple API's poll thread exits.
+One unexpected lightcap report id (for example after a tracker firmware
+update) therefore stopped tracking for the rest of the process while the
+ROS node stayed up.
+
+Upstream: https://github.com/collabora/libsurvive/commit/33880717300ea94ac4b6224389fbd0fc771ea425
+(https://github.com/collabora/libsurvive/pull/355; on master
+after our pin 32cf62c). Drop when the pin includes it.
+---
+ src/driver_vive.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/driver_vive.c b/src/driver_vive.c
+index 2a4c37d..5b0a590 100755
+--- a/src/driver_vive.c
++++ b/src/driver_vive.c
+@@ -3176,8 +3176,8 @@ void survive_data_cb_locked(uint64_t time_received_us, SurviveUSBInterface *si)
+ 		} else if (id == VIVE_REPORT_USB_TRACKER_LIGHTCAP_V1) {
+ 			SV_INFO("USB lightcap report is of an unexpected type for %s: %d (0x%02x)", obj->codename, id, id);
+ 		} else {
+-			SV_ERROR(SURVIVE_ERROR_HARWARE_FAULT, "USB lightcap report is of an unknown type for %s: %d (0x%02x)",
+-					 obj->codename, id, id);
++			SV_WARN("USB lightcap report is of an unknown type for %s: %d (0x%02x); ignoring",
++					obj->codename, id, id);
+ 		}
+ 
+ 		break;
+-- 
+2.53.0
+
