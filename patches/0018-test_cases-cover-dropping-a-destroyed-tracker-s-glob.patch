@@ -1,4 +1,4 @@
-From 41ab6217db12297612d10057770dab57582ce47e Mon Sep 17 00:00:00 2001
+From 039d904a1290239e728cce45f0956a694d4f5ca0 Mon Sep 17 00:00:00 2001
 From: Brennand Pierce <bren@bearrobotics.ai>
 Date: Tue, 1 Dec 2026 01:13:36 +0000
 Subject: [PATCH 18/18] test_cases: cover dropping a destroyed tracker's
@@ -20,15 +20,21 @@ in the solver's file is counted for the solver's own struct.
   disconnect hook and devices left (after the last device), with a
   later hook and no device, and with no later hook (unhooked); the
   disconnect calls made while closing reach the hooks before and after
-  the solver's.
+  the solver's, and none runs after the solver is freed while it is
+  still chained.
+
+Each case checks that exactly one solver is registered and, for the
+unhook case, that the solver's hook is the newest before closing, so a
+second solver (a plugin build registering its own) cannot hide which
+close branch ran.
 
 Carried by libsurvive_ros2 with patch 0017, which it tests. Not built by
 libsurvive_ros2's CMake (libsurvive's ENABLE_TESTS is off there);
 kinisi_ros builds and runs it with Bazel. Drop with 0017.
 ---
  src/test_cases/CMakeLists.txt             |   3 +
- src/test_cases/global_scene_solver_test.c | 179 ++++++++++++++++++++++
- 2 files changed, 182 insertions(+)
+ src/test_cases/global_scene_solver_test.c | 200 ++++++++++++++++++++++
+ 2 files changed, 203 insertions(+)
  create mode 100644 src/test_cases/global_scene_solver_test.c
 
 diff --git a/src/test_cases/CMakeLists.txt b/src/test_cases/CMakeLists.txt
@@ -47,10 +53,10 @@ index 7fa8049..cbb5de0 100644
      list(APPEND SURVIVE_TESTS_EXE test-${test})
 diff --git a/src/test_cases/global_scene_solver_test.c b/src/test_cases/global_scene_solver_test.c
 new file mode 100644
-index 0000000..cd174b2
+index 0000000..ce8b8ed
 --- /dev/null
 +++ b/src/test_cases/global_scene_solver_test.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,200 @@
 +/* Tests for the global scene solver's stored scenes, driver_global_scene_solver.c, when a tracker is destroyed
 + * (unplug, USB reset, reopen), and for its disconnect hook when libsurvive closes.
 + *
@@ -105,15 +111,26 @@ index 0000000..cd174b2
 +/* Disconnect hooks installed before the solver's (earlier) and after it (later, as the simple API and the node do). */
 +static disconnect_process_func earlier_prior, later_prior;
 +static int earlier_calls, later_calls;
++/* Set when a hook runs after the solver was freed: the free must come after the last chained call. */
++static bool hook_after_free;
 +static void earlier_hook(SurviveObject *so) {
 +	earlier_calls++;
++	hook_after_free |= tracked_gss_frees != 0;
 +	if (earlier_prior)
 +		earlier_prior(so);
 +}
 +static void later_hook(SurviveObject *so) {
 +	later_calls++;
++	hook_after_free |= tracked_gss_frees != 0;
 +	if (later_prior)
 +		later_prior(so);
++}
++
++static int solver_closes(const SurviveContext *ctx) {
++	int n = 0;
++	for (int i = 0; i < ctx->driver_ct; i++)
++		n += ctx->drivercloses[i] == DriverRegGlobalSceneSolverClose;
++	return n;
 +}
 +
 +/* A context as survive_startup leaves it, with the solver registered on top of earlier_hook. */
@@ -122,6 +139,7 @@ index 0000000..cd174b2
 +	tracked_gss_frees = 0;
 +	earlier_calls = later_calls = 0;
 +	earlier_prior = later_prior = 0;
++	hook_after_free = false;
 +
 +	SurviveContext *ctx = survive_init(0, 0);
 +	if (ctx == 0)
@@ -129,6 +147,12 @@ index 0000000..cd174b2
 +	earlier_prior = survive_install_disconnect_fn(ctx, earlier_hook);
 +	survive_startup(ctx);
 +	ctx->PoserFn = fake_poser;
++	/* Exactly this file's solver: a second one (e.g. a plugin build registering its own) would hide which hook is
++	   newest. */
++	if (solver_closes(ctx) != 1) {
++		fprintf(stderr, "expected one global scene solver, found %d\n", solver_closes(ctx));
++		return 0;
++	}
 +	tracked_gss = survive_get_driver_by_closefn(ctx, DriverRegGlobalSceneSolverClose);
 +	return ctx;
 +}
@@ -202,6 +226,7 @@ index 0000000..cd174b2
 +	ASSERT_EQ(later_calls, 2);
 +	ASSERT_EQ(earlier_calls, 2);
 +	ASSERT_EQ(tracked_gss_frees, 1);
++	ASSERT_EQ((int)hook_after_free, 0);
 +	return 0;
 +}
 +
@@ -222,12 +247,14 @@ index 0000000..cd174b2
 +	ASSERT_EQ(ctx != 0, 1);
 +	ASSERT_EQ(tracked_gss != 0, 1);
 +	add_tracker(ctx, "T20");
++	ASSERT_EQ(ctx->disconnectproc == disconnect_fn, 1);
 +
 +	/* The solver's hook is the newest: Close unhooks it, so the device's disconnect goes straight to earlier_hook. */
 +	survive_close(ctx);
 +	TEST_PRINTF("earlier %d, frees %d\n", earlier_calls, tracked_gss_frees);
 +	ASSERT_EQ(earlier_calls, 1);
 +	ASSERT_EQ(tracked_gss_frees, 1);
++	ASSERT_EQ((int)hook_after_free, 1); /* freed in Close, before the device's disconnect: nothing chains to it */
 +	return 0;
 +}
 -- 
