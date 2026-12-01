@@ -258,4 +258,47 @@ TEST_F(FreezeCalibration, AMarkerThatCannotBeCheckedFailsWithoutThrowing)
   EXPECT_NE(again.message.find("cannot check the marker"), std::string::npos) << again.message;
 }
 
+TEST_F(FreezeCalibration, AMarkerInAnUnreadableDirectoryIsWrittenQuietly)
+{
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root can read a mode 0300 directory";
+  }
+  start(config_);
+  stations(1, 1);
+  ASSERT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0).froze);
+
+  // Writable and searchable, not listable: the marker can be checked and written.
+  const fs::path dir = dir_ / "unreadable";
+  fs::create_directories(dir);
+  fs::permissions(dir, fs::perms::owner_write | fs::perms::owner_exec);
+  const auto again = libsurvive_ros2::freeze_calibration_now(ctx_, 0, (dir / "frozen").string());
+  const bool written = fs::exists(dir / "frozen");
+  fs::permissions(dir, fs::perms::owner_all);
+
+  EXPECT_TRUE(again.success) << again.message;
+  EXPECT_TRUE(written);
+  EXPECT_EQ(again.message.find("(cannot check the marker"), std::string::npos) << again.message;
+}
+
+TEST_F(FreezeCalibration, AFailedMarkerCheckIsNotReportedWhenTheMarkerIsWritten)
+{
+  start(config_);
+  stations(1, 1);
+  ASSERT_TRUE(libsurvive_ros2::freeze_calibration_now(ctx_, 0).froze);
+
+  // A symlink to itself: checking for the marker fails (ELOOP), and writing
+  // it (a temporary file renamed over the link) works. The call succeeds, so
+  // its message must not report the failed check.
+  const fs::path marker = dir_ / "frozen";
+  fs::create_symlink("frozen", marker);
+  std::error_code check;
+  fs::exists(marker, check);
+  ASSERT_TRUE(check) << "expected the check itself to fail";
+
+  const auto again = libsurvive_ros2::freeze_calibration_now(ctx_, 0, marker.string());
+  EXPECT_TRUE(again.success) << again.message;
+  EXPECT_EQ(again.message.find("(cannot check the marker"), std::string::npos) << again.message;
+  EXPECT_EQ(read(marker.string()).rfind("frozen ", 0), 0u);
+}
+
 }  // namespace
