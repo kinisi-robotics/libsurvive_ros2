@@ -1,8 +1,8 @@
 From 721ad87b0dfcb363b1cb047876a6162149f9f1ce Mon Sep 17 00:00:00 2001
 From: Brennand Pierce <bren@bearrobotics.ai>
 Date: Tue, 1 Dec 2026 00:38:18 +0000
-Subject: [PATCH] global_scene_solver: prune scenes of destroyed objects before
- every solve
+Subject: [PATCH 17/18] global_scene_solver: prune scenes of destroyed objects
+ before every solve
 
 Patch 0016 drops stored scenes whose SurviveObject was destroyed, but
 only in add_scenes(), i.e. when a new scene comes in. A tracker that is
