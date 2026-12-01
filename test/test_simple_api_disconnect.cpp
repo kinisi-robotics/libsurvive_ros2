@@ -139,6 +139,38 @@ TEST_F(SimpleApiDisconnect, ForgetsTheSurviveObjectAndKeepsTheSerial)
   }
 }
 
+TEST_F(SimpleApiDisconnect, AQueuedConfigEventLosesItsConfigWithTheDevice)
+{
+  SurviveObject * so = add_tracker();
+  const SurviveSimpleObject * sao = simple_object_of(so);
+  ASSERT_NE(sao, nullptr);
+
+  // The device's JSON config arrives (libsurvive owns the buffer and frees it
+  // with the device), and the config event is still queued when the device
+  // goes away.
+  const std::string json = "{\"device_class\": \"generic_tracker\"}";
+  char * conf = static_cast<char *>(std::malloc(json.size() + 1));
+  std::memcpy(conf, json.c_str(), json.size() + 1);
+  ctx_->configproc(so, conf, static_cast<int>(json.size()));
+  ASSERT_EQ(survive_simple_json_config(sao), conf);
+  survive_destroy_device(so);
+
+  // Its cfg must not point at the freed buffer.
+  int config_events = 0;
+  SurviveSimpleEvent event = {};
+  for (int i = 0; i < 100 && survive_simple_next_event(actx_, &event) !=
+    SurviveSimpleEventType_None; ++i)
+  {
+    if (event.event_type == SurviveSimpleEventType_ConfigEvent &&
+      event.d.config_event.object == sao)
+    {
+      ++config_events;
+      EXPECT_EQ(event.d.config_event.cfg, nullptr) << "config event points at a freed config";
+    }
+  }
+  EXPECT_EQ(config_events, 1);
+}
+
 TEST_F(SimpleApiDisconnect, AReplugIsANewObjectWithTheSameSerial)
 {
   SurviveObject * first = add_tracker();

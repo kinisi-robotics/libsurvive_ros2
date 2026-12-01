@@ -779,20 +779,30 @@ void Component::work()
             &event);
           auto obj = button_event->object;
           sensor_msgs::msg::Joy joy_msg;
-          joy_msg.header.frame_id = survive_simple_serial_number(button_event->object);
-          joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
-          joy_msg.axes.resize(SURVIVE_MAX_AXIS_COUNT * 2);
-          joy_msg.buttons.resize(SURVIVE_BUTTON_MAX * 2);
-          int64_t mask = survive_simple_object_get_button_mask(obj);
-          mask |= (survive_simple_object_get_touch_mask(obj) << SURVIVE_BUTTON_MAX);
-          for (int i = 0; i < SURVIVE_MAX_AXIS_COUNT * 2; i++) {
-            joy_msg.axes[i] =
-              static_cast<float>(survive_simple_object_get_input_axis(obj, (enum SurviveAxis)i));
+          // The device may have been destroyed since the event was queued:
+          // read it under the simple API's lock, and only while it is alive
+          // (patches/0020).
+          survive_simple_lock(actx_);
+          const bool alive = survive_simple_get_survive_object(obj) != nullptr;
+          if (alive) {
+            joy_msg.header.frame_id = survive_simple_serial_number(obj);
+            joy_msg.axes.resize(SURVIVE_MAX_AXIS_COUNT * 2);
+            joy_msg.buttons.resize(SURVIVE_BUTTON_MAX * 2);
+            int64_t mask = survive_simple_object_get_button_mask(obj);
+            mask |= (survive_simple_object_get_touch_mask(obj) << SURVIVE_BUTTON_MAX);
+            for (int i = 0; i < SURVIVE_MAX_AXIS_COUNT * 2; i++) {
+              joy_msg.axes[i] =
+                static_cast<float>(survive_simple_object_get_input_axis(obj, (enum SurviveAxis)i));
+            }
+            for (int i = 0; i < mask && i < static_cast<int>(joy_msg.buttons.size()); i++) {
+              joy_msg.buttons[i] = (mask >> i) & 1;
+            }
           }
-          for (int i = 0; i < mask && i < static_cast<int>(joy_msg.buttons.size()); i++) {
-            joy_msg.buttons[i] = (mask >> i) & 1;
+          survive_simple_unlock(actx_);
+          if (alive) {
+            joy_msg.header.stamp = this->get_ros_time("button", button_event->time);
+            joy_publisher_->publish(joy_msg);
           }
-          joy_publisher_->publish(joy_msg);
           break;
         }
 
@@ -800,10 +810,22 @@ void Component::work()
       case SurviveSimpleEventType_ConfigEvent: {
           const struct SurviveSimpleConfigEvent * config_event = survive_simple_get_config_event(
             &event);
+          // cfg points into the device's SurviveObject, which libsurvive
+          // frees when the device goes away; the simple API sets it to NULL
+          // for a queued event (patches/0020), and holding its lock while the
+          // object is alive keeps it valid for the copy.
           diagnostic_msgs::msg::KeyValue cfg_msg;
-          cfg_msg.key = survive_simple_serial_number(config_event->object);
-          cfg_msg.value = config_event->cfg;
-          cfg_publisher_->publish(cfg_msg);
+          survive_simple_lock(actx_);
+          const bool alive = config_event->cfg != nullptr &&
+            survive_simple_get_survive_object(config_event->object) != nullptr;
+          if (alive) {
+            cfg_msg.key = survive_simple_serial_number(config_event->object);
+            cfg_msg.value = config_event->cfg;
+          }
+          survive_simple_unlock(actx_);
+          if (alive) {
+            cfg_publisher_->publish(cfg_msg);
+          }
           break;
         }
 
