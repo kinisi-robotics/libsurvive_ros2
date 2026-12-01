@@ -31,6 +31,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <cstdlib>
 #include <ctime>
@@ -302,7 +303,15 @@ Component::Component(const rclcpp::NodeOptions & options)
     driver_args = stamp_record_path(driver_args, stamp);
   }
   if (!calibration_marker_file_.empty()) {
-    const bool marker = std::filesystem::exists(calibration_marker_file_);
+    // The error_code overload: an unreadable directory counts as no marker
+    // instead of throwing out of the constructor.
+    std::error_code marker_error;
+    const bool marker = std::filesystem::exists(calibration_marker_file_, marker_error);
+    if (marker_error) {
+      RCLCPP_WARN(
+        this->get_logger(), "cannot check calibration marker %s (%s): treating it as absent",
+        calibration_marker_file_.c_str(), marker_error.message().c_str());
+    }
     RCLCPP_INFO(
       this->get_logger(), "calibration marker %s %s: %s", calibration_marker_file_.c_str(),
       marker ? "present" : "absent",
@@ -591,8 +600,11 @@ FreezeOutcome freeze_calibration_now(
   }
   survive_release_ctx_lock(ctx);
 
+  // The error_code overload: an exists() that throws (EACCES) would escape the
+  // service callback and kill the node. If it cannot tell, write the marker.
+  std::error_code marker_error;
   if (out.success && !marker_file.empty() &&
-    (out.froze || !std::filesystem::exists(marker_file)))
+    (out.froze || !std::filesystem::exists(marker_file, marker_error)))
   {
     const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     char stamp[32];
